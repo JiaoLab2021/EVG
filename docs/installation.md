@@ -58,7 +58,7 @@ conda activate evg_env
 ./evg-install-tools
 ```
 
-Tab completion for a source build is set up as in the [main README](../README.md#installation).
+Tab completion for a source build is set up as in the [main README](https://github.com/JiaoLab2021/EVG#installation).
 
 ## Check the installation
 
