@@ -57,8 +57,8 @@ def find_change(record, last):
     return ""
 
 
-def run_cmd(cmd, cwd, files=()):
-    """Run a shell command in cwd unless it already finished with unchanged files; return its stdout; raise RuntimeError on failure or a missing literal `files` entry."""
+def run_cmd(cmd, cwd, files=(), log=None):
+    """Run a shell command in cwd unless it already finished with unchanged files; return its stdout; raise RuntimeError on failure or a missing literal `files` entry. With log, its stderr is also saved to cwd/log."""
     key = re.sub(r"(?<!\S)(-t|-@|-p|-j|--threads)([ =])\d+(?=\s|$)", r"\1\2N", cmd)
     record_file = os.path.join(cwd, ".evg", hashlib.sha256(key.encode()).hexdigest() + ".json")
     last = getattr(JOB, "last", None)
@@ -91,9 +91,11 @@ def run_cmd(cmd, cwd, files=()):
     result = subprocess.run("set -o pipefail; " + cmd, shell=True, executable="/bin/bash", cwd=cwd, env=ENV,
                             capture_output=True)
     stdout = result.stdout.strip().decode("utf-8", errors="replace")
-    stderr = result.stderr.strip().decode("utf-8", errors="replace")
-    if result.returncode != 0 or "FileNotFoundError" in stderr or "command not found" in stderr \
-            or "error" in stderr or "Error" in stderr:
+    if log:
+        with open(os.path.join(cwd, log), "wb") as f:
+            f.write(result.stderr)
+    if result.returncode != 0:
+        stderr = result.stderr.strip().decode("utf-8", errors="replace")
         raise RuntimeError(f"Command failed (exit {result.returncode}): {cmd}\n{stderr}")
 
     # ------ Record ------

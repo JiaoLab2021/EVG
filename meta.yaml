@@ -7,11 +7,14 @@ package:
 source:
   path: .
 
+build:
+  include_recipe: false
+
 requirements:
   build:
     - cmake >=3.15
     - make
-    - gcc >=7.3.0
+    - gcc >=8
     - python =3.9
     - zlib
     - bzip2
@@ -20,7 +23,7 @@ requirements:
 
   run:
     - cmake >=3.15
-    - gcc >=7.3.0
+    - gcc >=8
     - python =3.9
     - zlib
     - bzip2
@@ -29,13 +32,6 @@ requirements:
     - tabix
     - bwa
     - samtools
-    - vg
-    - graphaligner
-    - paragraph
-    - bayestyper ==1.5=h176a8bc_0
-    - graphtyper
-    - kmc
-    - pangenie
 
 test:
   commands:
@@ -44,7 +40,7 @@ test:
     - fastAQ --version
 
 channels:
-    - kdm801
+    - duzezhen
     - bioconda
     - defaults
     - conda-forge

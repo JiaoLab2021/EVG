@@ -37,23 +37,18 @@ int run_command(const graphvcf::GraphvcfConfig& config) {
         const graphvcf::MergeOptions& options = config.merge;
         VCFMerge VCFMergeClass(
             options.vcf_file,
-            options.paragraph_file,
-            options.graphtyper2_file,
-            options.bayestyper_file,
-            options.vg_map_file,
-            options.vg_giraffe_file,
-            options.graphaligner_file,
-            options.pangenie_file,
+            options.inputs,
             options.sample_name,
             options.mode,
             options.output_file,
+            options.match,
             config.threads
         );
         VCFMergeClass.run_index_merge();
         const bool similar_sample_found = VCFMergeClass.vcf_merge_filter();
         VCFMergeClass.result_save();
 
-        if (options.mode == "all" && similar_sample_found) {
+        if (options.mode == "all" && similar_sample_found && !options.output_file.empty()) {
             log_stream() << "Generating high-confidence VCF file in progress." << std::endl;
             VCFMergeClass.mMode = "specific";
 
@@ -69,16 +64,14 @@ int run_command(const graphvcf::GraphvcfConfig& config) {
     }
     case graphvcf::Command::Recall: {
         const graphvcf::RecallOptions& options = config.recall;
-        VCFRecall VCFRecallClass(options.truth_file, options.evaluate_file, options.score_field, options.roc_type, config.threads);
-        VCFRecallClass.build_true_index();
-        if (options.model == "recall") {
-            VCFRecallClass.evaluate_recall();
-        } else if (options.model == "genotype") {
-            VCFRecallClass.evaluate_genotype();
-        } else {
+        VCFRecall VCFRecallClass(options.truth_file, options.evaluate_file, options.model, options.score_field, options.roc_type, options.match, config.threads);
+        if (options.model == "gramtools") {
             VCFRecallClass.convert_gramtools();
-            VCFRecallClass.evaluate_genotype();
         }
+        VCFRecallClass.build_indexes();
+        VCFRecallClass.evaluate_calls();
+        VCFRecallClass.save_summary();
+        VCFRecallClass.write_roc_tables();
         return 0;
     }
     case graphvcf::Command::Split: {

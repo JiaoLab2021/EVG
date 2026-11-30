@@ -1,59 +1,72 @@
 #pragma once
 
-#include <fstream>
-#include <string>
-#include <string.h>
-#include <iostream>
-#include <vector>
-#include <numeric>
-#include <map>
 #include <cmath>
+#include <map>
+#include <numeric>
 #include <sstream>
+#include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include "vcf_open.hpp"
+#include "allele_match.hpp"
 #include "save.hpp"
 #include "strip_split_join.hpp"
-#include "sort_find.hpp"
+#include "vcf_open.hpp"
 
 using namespace std;
 
-// Index of the population VCF and the matched tool calls.
+// One called ALT of a tool matched to an ALT of a population record.
+struct AllelePair {
+    uint32_t pos;  // POS of the population record
+    int alt;  // population ALT index (1-based)
+    size_t call;  // index of the called ALT
+    double score;  // match_alleles score
+    uint32_t distance;  // distance of the two change starts
+    uint32_t posDistance;  // distance of the two record POS
+};
+
+// One tool's call placed at a population site.
+struct SiteCall {
+    float depth = 0;  // total depth of the call
+    vector<int> gtVec;  // population allele of each haplotype
+    double score = 0;  // mean match score of the alleles placed here
+    uint64_t distance = 0;  // summed distance of their change starts
+    uint32_t size = 0;  // largest length change of the alleles placed here
+};
+
+// Index of the population VCF and the placed tool calls.
 struct baseVcfStruct {
     string headInfo;
 
-    map<string, vector<uint32_t> > startMap;  // map<chromosome, vector<start> >
-    map<string, vector<uint32_t> > refLenMap;  // map<chromosome, vector<refLen> >
-    map<string, vector<vector<uint32_t> > > qryLenVecVecMap;  // map<chromosome, vector<vector<qryLen> > >
+    map<string, vector<tuple<uint32_t, uint32_t, int> > > alleleStartMap;  // map<chromosome, sorted vector<(change start, POS, ALT index)> >
 
     vector<string> sampleNameVec;
+    size_t columnNum = 0;  // columns of the #CHROM line
 
-    unordered_map<string, unordered_map<uint32_t, tuple<string, vector<string> > > > BaseInfoTupMap;  // map<chromosome, map<start, tuple<vcfInfo, vector<gt> > > >
+    unordered_map<string, unordered_map<uint32_t, tuple<string, vector<string> > > > BaseInfoTupMap;  // map<chromosome, map<POS, tuple<vcfInfo, vector<gt> > > >
 
-    map<string, map<uint32_t, map<string, tuple<vector<float>, vector<int> > > > > recallSoftwareGtDepVecMap;  // map<chromosome, map<start, map<software, tuple<vector<depth>, vector<gt> > > > >
+    map<string, map<uint32_t, map<string, SiteCall> > > siteCallMap;  // map<chromosome, map<POS, map<software, call> > >
 
     map<string, tuple<float, float, float>> depthMap;  // map<software, tuple<mean, variance, sd> >
-    map<string, int> softwateSampleIdx;  // map<software, sample column>
-
-    int colNum;
-
-    baseVcfStruct() : colNum(0) {}
 };
 
 // Index of the calls of one tool, per chromosome.
 struct softwareVcfStruct {
-    string software;
+    string software;  // the NAME of -i NAME=FILE, else headerTool
+    string headerTool;  // tool identified from the header ("" if none)
 
-    map<string, vector<uint32_t> > startMap;  // map<chromosome, vector<start> >
-    map<string, vector<uint32_t> > refLenMap;  // map<chromosome, vector<refLen> >
-    map<string, vector<vector<uint32_t> > > qryLenVecVecMap;  // map<chromosome, vector<vector<qryLen of each haplotype> > >
+    map<string, vector<uint32_t> > posMap;  // map<chromosome, vector<POS> >
     map<string, vector<vector<int> > > gtVecMap;  // map<chromosome, vector<vector<genotype> > >
-    map<string, vector<vector<float> > > depthVecMap;  // map<chromosome, vector<vector<depth> > >
+    map<string, vector<float> > callDepthMap;  // map<chromosome, vector<total depth> >
+    map<string, string> alleleTextMap;  // map<chromosome, VCF columns 1-8 of every call with only REF, the called ALTs and a symbolic call's INFO>
+    map<string, vector<size_t> > alleleEndMap;  // map<chromosome, vector<end of each call's text in alleleTextMap> >
 
-    vector<float> depthVec;
+    vector<float> depthVec;  // total depth of every record (depth statistics)
 
     int sampleIdx = 0;  // column of the sample in the tool VCF
+    size_t emptyNum = 0;  // records whose genotype has no ALT
     tuple<float, float, float> depthStats;  // tuple<mean, variance, sd> of depthVec
 };
 
@@ -63,22 +76,18 @@ class VCFMerge
 private:
     string trueVcf_;
 
-    string ParagraphVcf_;
-    string GraphTyper2Vcf_;
-    string BayesTyperVcf_;
-    string MAPVcf_;
-    string GiraffeVcf_;
-    string GraphAlignerVcf_;
-    string PanGenieVcf_;
+    vector<pair<string, string> > inputVec_;  // (NAME or "", FILE) of the tool VCFs in command-line order
 
     string sampleName_;
 
+    MatchOptions match_;
+
     uint32_t threads_;
 
-    uint16_t softwareNum_ = 0;
+    size_t softwareNum_ = 0;
     bool paragraphInputBool_ = false;
 
-    map<string, map<int, string > > outChrStartInfoMap_;  // map<chromosome, map<start, vcfInfo> >
+    map<string, map<int, string > > outChrStartInfoMap_;  // map<chromosome, map<POS, vcfInfo> >
 
     baseVcfStruct mergeVcfStruct_;
 
@@ -103,46 +112,27 @@ private:
 
     void index_software_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwareVcfStruct & softvcfStructure) const;
 
-    vector<float> get_depth(
-        const vector<string> & informationsVec,
-        const uint32_t& sampleIdx
-    ) const;
+    float get_depth(const vector<string> & informationsVec, const uint32_t& sampleIdx) const;
 
-    vector<int> get_gt_sample(
-        const vector<string> & informationsVec,
-        uint32_t sampleIdx
-    ) const;
+    vector<int> get_gt_sample(const vector<string> & informationsVec, uint32_t sampleIdx) const;
 
-    tuple<int, int> recall_push(
-        const string chromosome,
-        const uint32_t trueRefStart,
-        const string software,
-        const vector<uint32_t> qryLenVec,
-        const vector<int> gtVec,
-        const int gt,
-        const float depth,
-        uint32_t j,
-        uint32_t k,
-        uint32_t l,
-        int64_t & indexLeft,
-        int64_t & indexRight
-    );
-
-    void vcf_merge(
+    void merge_tool_calls(
         softwareVcfStruct & softvcfStructure
     );
 
-    int64_t sv_length_select(
-        const string & vcfInfo,
-        const vector<int> & gtVec
-    );
+    vector<AllelePair> pair_call_alleles(
+        const string & chromosome,
+        const vector<pair<int, Allele> > & callAlleleVec,
+        bool sameChangeOnly
+    ) const;
 
     string filter_rule(
-        vector<vector<int>> & gtAllVec,
-        vector<string> & softwareVec,
-        vector<float> & depthNorVec,
+        const vector<vector<int> > & gtAllVec,
+        const vector<string> & softwareVec,
+        const vector<float> & depthNorVec,
+        uint32_t pos,
         const string & vcfInfo
-    );
+    ) const;
 
     tuple<float, float, float> cal_var_sd(const vector<float>& data) const;
 public:
@@ -151,16 +141,11 @@ public:
 
     VCFMerge(
         const string& trueVcf,
-        const string& ParagraphVcf,
-        const string& GraphTyper2Vcf,
-        const string& BayesTyperVcf,
-        const string& MAPVcf,
-        const string& GiraffeVcf,
-        const string& GraphAlignerVcf,
-        const string& PanGenieVcf,
+        const vector<pair<string, string> >& inputVec,
         const string& sampleName,
         const string& mode,
         const string& outputFileName,
+        const MatchOptions& match,
         uint32_t threads
     );
 

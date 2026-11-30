@@ -52,10 +52,6 @@ void Delly2VCF::convert_vcf()
 
     ProcessedRecord<string> record;
     while (VCFOPENCLASS.read(record)) {
-        if (record.info.line.empty()) {
-            continue;
-        }
-
         if (record.info.line.find("#") != string::npos) {
             outStream << record.info.line << endl;
             continue;

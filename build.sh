@@ -5,3 +5,5 @@ rm -rf build/CMakeCache.txt build/CMakeFiles build/external_build build/generate
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX"
 cmake --build build -j "$CPU_COUNT"
 cmake --install build
+mkdir -p "$PREFIX/etc/conda/activate.d"
+cp completion/conda_activate.sh "$PREFIX/etc/conda/activate.d/evg.sh"

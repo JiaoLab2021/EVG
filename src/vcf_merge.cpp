@@ -1,7 +1,11 @@
 #include "../include/vcf_merge.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <deque>
+#include <functional>
 #include <future>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -11,24 +15,16 @@
 
 using namespace std;
 
-// Store the input files, sample name, mode, output name and thread count.
+// Store the input files, sample name, mode, output name, matching settings and thread count.
 VCFMerge::VCFMerge(
     const string& trueVcf,
-    const string& ParagraphVcf,
-    const string& GraphTyper2Vcf,
-    const string& BayesTyperVcf,
-    const string& MAPVcf,
-    const string& GiraffeVcf,
-    const string& GraphAlignerVcf,
-    const string& PanGenieVcf,
+    const vector<pair<string, string> >& inputVec,
     const string& sampleName,
     const string& mode,
     const string& outputFileName,
+    const MatchOptions& match,
     uint32_t threads
-) : trueVcf_(trueVcf), ParagraphVcf_(ParagraphVcf), GraphTyper2Vcf_(GraphTyper2Vcf),
-    BayesTyperVcf_(BayesTyperVcf), MAPVcf_(MAPVcf), GiraffeVcf_(GiraffeVcf),
-    GraphAlignerVcf_(GraphAlignerVcf), PanGenieVcf_(PanGenieVcf), sampleName_(sampleName),
-    threads_(threads), mMode(mode), mOutputFileName(outputFileName) {}
+) : trueVcf_(trueVcf), inputVec_(inputVec), sampleName_(sampleName), match_(match), threads_(threads), mMode(mode), mOutputFileName(outputFileName) {}
 
 // Index the population VCF (output header, samples, positions, allele lengths, genotypes) and check its order in the same pass.
 Outcome<baseVcfStruct> VCFMerge::build_basefile_index() const {
@@ -53,32 +49,47 @@ Outcome<baseVcfStruct> VCFMerge::build_basefile_index() const {
         return pass.fail<baseVcfStruct>(current_exception());
     }
 
+    // ------ Change start of every ALT of the records kept (the last at each POS), sorted ------
+    pass.index([&] {
+        for (const auto& [chromosome, infoMap] : index.BaseInfoTupMap) {
+            vector<tuple<uint32_t, uint32_t, int> >& alleleStartVec = index.alleleStartMap[chromosome];
+            for (const auto& [pos, info] : infoMap) {
+                const vector<Allele> alleleVec = make_alleles(pos, get<0>(info));
+                for (size_t m = 0; m < alleleVec.size(); m++) {
+                    if (alleleVec[m].kind != 'N') alleleStartVec.emplace_back(alleleVec[m].start, pos, static_cast<int>(m + 1));
+                }
+            }
+            sort(alleleStartVec.begin(), alleleStartVec.end());
+        }
+    });
+
     return pass.finish(std::move(index));
 }
 
-// Add a header line of the population VCF to the output header; #CHROM also gives the sample names and the column count.
+// Add a header line of the population VCF to the output header (its FORMAT lines replaced by the merge fields); #CHROM also gives the sample names and the column count.
 void VCFMerge::index_base_header(const VCFINFOSTRUCT & INFOSTRUCTTMP, baseVcfStruct & index) const {
-    if (INFOSTRUCTTMP.line.find("#CHROM") != string::npos) {
+    if (INFOSTRUCTTMP.line.rfind("#CHROM", 0) == 0) {
+        const vector<string>& lineVec = INFOSTRUCTTMP.lineVec;
+        if (lineVec.size() < 8) throw runtime_error("the #CHROM line has fewer than 8 columns -> " + INFOSTRUCTTMP.line);
+        index.headInfo += "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
         index.headInfo += "##FORMAT=<ID=SO,Number=1,Type=String,Description=\"Software\">\n";
         index.headInfo += "##FORMAT=<ID=DP,Number=1,Type=Float,Description=\"Total filtered read depth used for genotyping.\">\n";
         index.headInfo += "##FORMAT=<ID=ADP,Number=1,Type=Float,Description=\"Average depth\">\n";
         index.headInfo += "##FORMAT=<ID=NDP,Number=1,Type=Float,Description=\"Depth after z-score normalization\">\n";
 
-        vector<string> informationsVecTmp{&INFOSTRUCTTMP.lineVec[0], &INFOSTRUCTTMP.lineVec[0]+9};
-        index.headInfo += join(informationsVecTmp, "\t") + "\t" + sampleName_ + "\n";
-
-        vector<string> sampleNameVecTmp{&INFOSTRUCTTMP.lineVec[9], &INFOSTRUCTTMP.lineVec[0] + INFOSTRUCTTMP.lineVec.size()};
-        index.sampleNameVec = sampleNameVecTmp;
-
-        index.colNum = INFOSTRUCTTMP.lineVec.size();
-    } else {
+        index.headInfo += join(vector<string>(lineVec.begin(), lineVec.begin() + 8), "\t") + "\tFORMAT\t" + sampleName_ + "\n";
+        index.sampleNameVec.assign(lineVec.begin() + min<size_t>(9, lineVec.size()), lineVec.end());
+        index.columnNum = lineVec.size();
+    } else if (INFOSTRUCTTMP.line.rfind("##FORMAT=", 0) != 0) {
         index.headInfo += INFOSTRUCTTMP.line + "\n";
     }
 }
 
-// Index one population record: position, site columns with genotypes, REF length and every ALT length.
+// Index one population record: its site columns and the genotypes of all samples (a later record at the same POS replaces it).
 void VCFMerge::index_base_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, baseVcfStruct & index) const {
-    index.startMap[INFOSTRUCTTMP.CHROM].push_back(INFOSTRUCTTMP.POS);
+    if (INFOSTRUCTTMP.lineVec.size() != index.columnNum) {
+        throw runtime_error("the population record has another number of columns than the header -> " + INFOSTRUCTTMP.CHROM + " " + to_string(INFOSTRUCTTMP.POS));
+    }
 
     vector<string> gtVec = this->get_gt_all(INFOSTRUCTTMP.lineVec);
 
@@ -86,19 +97,6 @@ void VCFMerge::index_base_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, baseVcfStr
     informationsVecTmp.push_back("GT:SO:DP:ADP:NDP");
 
     index.BaseInfoTupMap[INFOSTRUCTTMP.CHROM][INFOSTRUCTTMP.POS] = make_tuple(join(informationsVecTmp, "\t"), gtVec);
-
-    uint32_t refLen;
-    vector<uint32_t> qryLenVec;
-    tie(refLen, qryLenVec) = get_hap_len(
-        INFOSTRUCTTMP.ID,
-        INFOSTRUCTTMP.REF,
-        INFOSTRUCTTMP.ALT,
-        {0, 0},
-        "all"
-    );
-
-    index.refLenMap[INFOSTRUCTTMP.CHROM].push_back(refLen);
-    index.qryLenVecVecMap[INFOSTRUCTTMP.CHROM].push_back(qryLenVec);
 }
 
 // Return the genotypes of all samples with '|' separators; missing or unknown genotypes become 0|0.
@@ -126,12 +124,12 @@ vector<string> VCFMerge::get_gt_all(
             } else if (gt.find("|") != string::npos) {
                 splitStr = "|";
             } else {
-                warning_stream() << "Genotype does not contain '\\' or '|', replace with 0|0 -> " << lineVec[0] << ":" << lineVec[1] << endl;
+                warning_stream() << "Genotype does not contain '/' or '|', replace with 0|0 -> " << lineVec[0] << ":" << lineVec[1] << endl;
                 gtVec.push_back("0|0");
                 continue;
             }
 
-            if (gt == "." || gt == ".|." || gt == "./." || gt == "0" || gt == "0|0" || gt == "0/0") {
+            if (gt == ".|." || gt == "./." || gt == "0|0" || gt == "0/0") {
                 gtVec.push_back("0|0");
                 continue;
             }
@@ -144,30 +142,21 @@ vector<string> VCFMerge::get_gt_all(
     return gtVec;
 }
 
-// Index the population VCF here while up to threads - 1 tool VCFs are indexed as tasks (-t 1: one by one after it); merge each tool in order, then release it.
+// Index the population VCF here while up to threads - 1 tool VCFs are indexed as tasks (-t 1: one by one after it); merge each tool in input order, then release it.
 void VCFMerge::run_index_merge()
 {
-    vector<string> softwareVec = {ParagraphVcf_, MAPVcf_, GraphTyper2Vcf_, BayesTyperVcf_, GiraffeVcf_, GraphAlignerVcf_, PanGenieVcf_};
-    vector<string> softwareNameVec = {"Paragraph", "VG-MAP", "GraphTyper2", "BayesTyper", "VG-Giraffe", "GraphAligner", "PanGenie"};
-
-    vector<size_t> toolIdx;
-    for (size_t i = 0; i < softwareVec.size(); i++) {
-        if (!softwareVec[i].empty()) {
-            toolIdx.push_back(i);
-        }
-    }
-
     const size_t maxTasks = threads_ > 1 ? threads_ - 1 : 1;
-    deque<pair<size_t, future<Outcome<softwareVcfStruct> > > > tasks;  // tool index tasks in tool order (each slot exists before its task)
+    deque<pair<size_t, future<Outcome<softwareVcfStruct> > > > tasks;  // tool index tasks in input order (each slot exists before its task)
     size_t nextTool = 0;
+    map<string, string> softwareFileMap;  // map<software, file> of the merged tools
 
     // Start tool index tasks up to the budget.
     auto start_tools = [&] {
-        while (nextTool < toolIdx.size() && tasks.size() < maxTasks) {
-            const size_t i = toolIdx[nextTool++];
+        while (nextTool < inputVec_.size() && tasks.size() < maxTasks) {
+            const size_t i = nextTool++;
             tasks.emplace_back(i, future<Outcome<softwareVcfStruct> >());
-            tasks.back().second = start_task(threads_, [this, file = softwareVec[i], software = softwareNameVec[i]] {
-                return build_softwarefile_index(file, software);
+            tasks.back().second = start_task(threads_, [this, i] {
+                return build_softwarefile_index(inputVec_[i].second, inputVec_[i].first);
             });
         }
     };
@@ -186,14 +175,19 @@ void VCFMerge::run_index_merge()
             softwareVcfStruct softvcfStructure = std::move(tasks.front().second.get().get());
             tasks.pop_front();
 
-            mergeVcfStruct_.softwateSampleIdx[softwareNameVec[i]] = softvcfStructure.sampleIdx;
-            mergeVcfStruct_.depthMap[softwareNameVec[i]] = softvcfStructure.depthStats;
+            const auto [fileIter, added] = softwareFileMap.emplace(softvcfStructure.software, inputVec_[i].second);
+            if (!added) {
+                throw runtime_error("'" + fileIter->second + "' and '" + inputVec_[i].second + "' are both '" + softvcfStructure.software
+                    + "'; give them different names with -i NAME=FILE.");
+            }
 
-            vcf_merge(softvcfStructure);
+            mergeVcfStruct_.depthMap[softvcfStructure.software] = softvcfStructure.depthStats;
+
+            merge_tool_calls(softvcfStructure);
 
             softwareNum_++;
 
-            if (softwareNameVec[i] == "Paragraph") {
+            if (softvcfStructure.software == "Paragraph") {
                 paragraphInputBool_ = true;
             }
         }
@@ -205,7 +199,7 @@ void VCFMerge::run_index_merge()
     }
 }
 
-// Index the PASS, non-reference calls, sample column and depth statistics of one tool VCF, checking its order (a pool task: one reading thread).
+// Index the software name, PASS non-reference calls, sample column and depth statistics of one tool VCF, checking its order (a pool task).
 Outcome<softwareVcfStruct> VCFMerge::build_softwarefile_index(
     const string & vcfFileName,
     const string & software
@@ -217,7 +211,7 @@ Outcome<softwareVcfStruct> VCFMerge::build_softwarefile_index(
 
     SortedIndexPass pass(vcfFileName);
     try {
-        log_stream() << "Building index: " << software << endl;
+        log_stream() << "Building index: '" << vcfFileName << "'" << endl;
 
         VCFINFOSTRUCT INFOSTRUCTTMP;
         VCFOPEN VCFOPENCLASS(vcfFileName);
@@ -234,15 +228,40 @@ Outcome<softwareVcfStruct> VCFMerge::build_softwarefile_index(
         return pass.fail<softwareVcfStruct>(current_exception());
     }
 
-    // ------ Depth statistics (not after an index error) ------
-    pass.index([&] { softvcfStructure.depthStats = cal_var_sd(softvcfStructure.depthVec); });
+    // ------ Header check and depth statistics (not after an index error) ------
+    pass.index([&] {
+        if (softvcfStructure.sampleIdx == 0) throw runtime_error("no #CHROM line with '" + sampleName_ + "' in '" + vcfFileName + "'");
+        if (softvcfStructure.emptyNum > 0) {
+            warning_stream() << "'" << vcfFileName << "': skipped " << softvcfStructure.emptyNum << " records whose genotype has no ALT." << endl;
+        }
+        softvcfStructure.depthStats = cal_var_sd(softvcfStructure.depthVec);
+    });
 
     return pass.finish(std::move(softvcfStructure));
 }
 
-// Find the sample's column on the #CHROM line of a tool VCF; throw if the sample is not there.
+// Identify the tool from the header (Paragraph and varigraph first: they copy the population header) and find the sample's column.
 void VCFMerge::index_software_header(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwareVcfStruct & softvcfStructure) const {
-    if (INFOSTRUCTTMP.line.find("#CHROM") != string::npos) {
+    static const vector<pair<string, string> > signatureVec = {
+        {"##INFO=<ID=GRMPY_ID,", "Paragraph"}, {"##FORMAT=<ID=CAK,", "varigraph"}, {"##BayesTyperOptions", "BayesTyper"},
+        {"##source=Graphtyper", "GraphTyper2"}, {"##FORMAT=<ID=KC,", "PanGenie"}, {"##INFO=<ID=AT,", "vg"}
+    };
+    for (const auto& [signature, tool] : signatureVec) {
+        if (tool == softvcfStructure.headerTool) break;  // a signature of higher priority was seen
+        if (INFOSTRUCTTMP.line.compare(0, signature.size(), signature) == 0) {
+            softvcfStructure.headerTool = tool;
+            break;
+        }
+    }
+
+    if (INFOSTRUCTTMP.line.rfind("#CHROM", 0) == 0) {
+        if (softvcfStructure.software.empty()) {
+            if (softvcfStructure.headerTool.empty()) {
+                throw runtime_error("cannot identify the tool from the header; name it with -i NAME=FILE.");
+            }
+            softvcfStructure.software = softvcfStructure.headerTool;
+        }
+
         uint32_t sampleIdx = distance(INFOSTRUCTTMP.lineVec.begin(), find(INFOSTRUCTTMP.lineVec.begin()+9, INFOSTRUCTTMP.lineVec.end(), sampleName_));
 
         if (sampleIdx == INFOSTRUCTTMP.lineVec.size()) {
@@ -254,7 +273,7 @@ void VCFMerge::index_software_header(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwa
     }
 }
 
-// Index one tool call: its depth always counts for the statistics; PASS, non-reference calls also get position, genotype and lengths.
+// Index one tool call: its depth always counts for the statistics; PASS, non-reference calls also get position, genotype, depth and alleles.
 void VCFMerge::index_software_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwareVcfStruct & softvcfStructure) const {
     const uint32_t sampleIdx = softvcfStructure.sampleIdx;
     if (sampleIdx == 0) {
@@ -264,23 +283,23 @@ void VCFMerge::index_software_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwa
         throw runtime_error("The sample column is missing -> " + INFOSTRUCTTMP.CHROM + " " + to_string(INFOSTRUCTTMP.POS));
     }
 
-    vector<float> depthVec = get_depth(
+    const float depth = get_depth(
         INFOSTRUCTTMP.lineVec,
         sampleIdx
     );
-    float depSum = accumulate(depthVec.begin(), depthVec.end(), 0.0);
-    softvcfStructure.depthVec.push_back(depSum);
+    softvcfStructure.depthVec.push_back(depth);
 
     vector<int> gtVec = get_gt_sample(
         INFOSTRUCTTMP.lineVec,
         sampleIdx
     );
-    string gt = join(gtVec, "/");
 
-    if (gt == "0/0" || gt == "0" || gt == "." || gt == "./." || gtVec.size() == 0) {
-        warning_stream() << "The genotype of the variant is empty, skip this site -> "
-            << INFOSTRUCTTMP.CHROM << " "
-            << INFOSTRUCTTMP.POS << endl;
+    if (any_of(gtVec.begin(), gtVec.end(), [&](int gt) { return gt < 0 || static_cast<size_t>(gt) > INFOSTRUCTTMP.ALTVec.size(); })) {
+        throw runtime_error("number of genotyping and ALT sequences do not match -> " + INFOSTRUCTTMP.CHROM + " " + to_string(INFOSTRUCTTMP.POS));
+    }
+
+    if (none_of(gtVec.begin(), gtVec.end(), [](int gt) { return gt > 0; })) {
+        softvcfStructure.emptyNum++;
         return;
     }
 
@@ -288,70 +307,63 @@ void VCFMerge::index_software_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwa
         return;
     }
 
-    int refLen;
-    vector<uint32_t> qryLenVec;
-    tie(refLen, qryLenVec) = get_hap_len(
-        INFOSTRUCTTMP.ID,
-        INFOSTRUCTTMP.REF,
-        INFOSTRUCTTMP.ALT,
-        gtVec,
-        "hap"
-    );
-
-    softvcfStructure.startMap[INFOSTRUCTTMP.CHROM].push_back(INFOSTRUCTTMP.POS);
+    softvcfStructure.posMap[INFOSTRUCTTMP.CHROM].push_back(INFOSTRUCTTMP.POS);
     softvcfStructure.gtVecMap[INFOSTRUCTTMP.CHROM].push_back(gtVec);
-    softvcfStructure.depthVecMap[INFOSTRUCTTMP.CHROM].push_back(depthVec);
+    softvcfStructure.callDepthMap[INFOSTRUCTTMP.CHROM].push_back(depth);
 
-    softvcfStructure.refLenMap[INFOSTRUCTTMP.CHROM].push_back(refLen);
-    softvcfStructure.qryLenVecVecMap[INFOSTRUCTTMP.CHROM].push_back(qryLenVec);
+    // ------ VCF columns for matching: REF, the called ALTs (the others left empty) and INFO if one is symbolic ------
+    string& alleleText = softvcfStructure.alleleTextMap[INFOSTRUCTTMP.CHROM];
+    alleleText += "\t\t\t" + INFOSTRUCTTMP.REF;
+    bool symbolic = false;
+    for (size_t a = 0; a < INFOSTRUCTTMP.ALTVec.size(); a++) {
+        alleleText += a == 0 ? '\t' : ',';
+        if (find(gtVec.begin(), gtVec.end(), static_cast<int>(a + 1)) != gtVec.end()) {
+            alleleText += INFOSTRUCTTMP.ALTVec[a];
+            symbolic = symbolic || INFOSTRUCTTMP.ALTVec[a].find_first_of("<[]") != string::npos;
+        }
+    }
+    alleleText += "\t\t\t" + (symbolic ? INFOSTRUCTTMP.INFO : string());
+    softvcfStructure.alleleEndMap[INFOSTRUCTTMP.CHROM].push_back(alleleText.size());
 }
 
-// Return the per-allele depth of the sample from FORMAT DP, MAC (BayesTyper) or KC (PanGenie).
-vector<float> VCFMerge::get_depth(
+// Return the sample's total depth from FORMAT DP, MAC (BayesTyper), KC (PanGenie) or CAK (varigraph); missing, -1 or unreadable values count as 0.
+float VCFMerge::get_depth(
     const vector<string> & informationsVec,
     const uint32_t & sampleIdx
 ) const {
-    vector<float> depthVec;
-
-    vector<string> formatVec = split(informationsVec[8], ":");
-
-    uint32_t depthIndex = distance(formatVec.begin(), find(formatVec.begin(), formatVec.end(), "DP"));
-
-    if (depthIndex == formatVec.size()) {
-        depthIndex = distance(formatVec.begin(), find(formatVec.begin(), formatVec.end(), "MAC"));
+    const vector<string> formatVec = split(informationsVec[8], ":");
+    size_t depthIndex = formatVec.size();
+    for (const char* key : {"DP", "MAC", "KC", "CAK"}) {
+        depthIndex = find(formatVec.begin(), formatVec.end(), key) - formatVec.begin();
+        if (depthIndex < formatVec.size()) break;
     }
     if (depthIndex == formatVec.size()) {
-        depthIndex = distance(formatVec.begin(), find(formatVec.begin(), formatVec.end(), "KC"));
+        warning_stream() << "no [DP,MAC,KC,CAK] information in FORMAT -> " << informationsVec[0] << ":" << informationsVec[1] << endl;
+        return 0;
     }
 
-    if (depthIndex == formatVec.size()) {
-        warning_stream() << "no [DP,MAC,KC] information in FORMAT -> " << informationsVec[0] << ":" << informationsVec[1] << endl;
-        depthVec = {0, 0};
+    const vector<string> sampleVec = split(informationsVec[sampleIdx], ":");
+    if (depthIndex >= sampleVec.size()) {
+        warning_stream() << "no [DP,MAC,KC,CAK] information in column " << sampleIdx << " -> " << informationsVec[sampleIdx] << endl;
+        return 0;
     }
-    else {
-        vector<string> splitResult = split(informationsVec[sampleIdx], ":");
 
-        if (depthIndex < splitResult.size()) {
-            auto depthSplit = split(splitResult[depthIndex], ",");
-            for (auto it : depthSplit) {
-                if (it == "-1") {
-                    it = "0";
-                }
-                try {
-                    depthVec.push_back(stof(it));
-                } catch (const std::exception& e) {
-                    warning_stream() << "stof(it) conversion failed. Replaced with {0,0} -> " << it << endl;
-                    depthVec = {0, 0};
-                }
-            }
+    float total = 0;
+    for (const string& value : split(sampleVec[depthIndex], ",")) {
+        size_t used = 0;
+        float depth = 0;
+        try {
+            depth = stof(value, &used);
+        } catch (const std::exception&) {
+            used = 0;
         }
-        else {
-            warning_stream() << "no [DP,MAC,KC] information in column " << sampleIdx << " -> " << informationsVec[sampleIdx] << endl;
-            depthVec = {0, 0};
+        if (used != value.size() || !isfinite(depth)) {
+            if (value != ".") warning_stream() << "unreadable depth, counted as 0 -> " << value << endl;
+            continue;
         }
+        if (depth > 0) total += depth;
     }
-
-    return depthVec;
+    return total;
 }
 
 // Return the genotype of one sample (0 = last column) as integers; missing or unparsable genotypes become {0, 0}.
@@ -369,14 +381,8 @@ vector<int> VCFMerge::get_gt_sample(
         warning_stream() << "No [GT] information in FORMAT, replace with 0|0 -> " << informationsVec[0] << ":" << informationsVec[1] << endl;
         gtVec = {0, 0};
     } else {
-        string gt;
-
-        if (sampleIdx == 0) {
-            gt = VCFOPEN::sample_gt(informationsVec, informationsVec.size() - 1, gtIndex);
-        }
-        else {
-            gt = VCFOPEN::sample_gt(informationsVec, sampleIdx, gtIndex);
-        }
+        string gt = VCFOPEN::sample_gt(informationsVec, sampleIdx, gtIndex);
+        if (gt == ".") return {0, 0};
 
         string splitStr;
         if (gt.find("/") != string::npos) {
@@ -384,7 +390,7 @@ vector<int> VCFMerge::get_gt_sample(
         }  else if (gt.find("|") != string::npos) {
             splitStr = "|";
         }  else {
-            warning_stream() << "Genotype does not contain '\\' or '|', replace with 0|0 -> " << informationsVec[0] << ":" << informationsVec[1] << endl;
+            warning_stream() << "Genotype does not contain '/' or '|', replace with 0|0 -> " << informationsVec[0] << ":" << informationsVec[1] << endl;
             gtVec = {0, 0};
             return gtVec;
         }
@@ -395,403 +401,204 @@ vector<int> VCFMerge::get_gt_sample(
                 gtVec = {0, 0};
                 return gtVec;
             }
+            size_t used = 0;
+            int allele = 0;
             try {
-                gtVec.push_back(stoi(it));
-            } catch (const std::exception& e) {
-                warning_stream() << "stoi(it) conversion failed. Replaced with {0,0} -> " << it << endl;
+                allele = stoi(it, &used);
+            } catch (const std::exception&) {
+                used = 0;
+            }
+            if (used == 0 || used != it.size()) {
+                warning_stream() << "unreadable genotype, replaced with {0,0} -> " << informationsVec[0] << ":" << informationsVec[1] << " " << it << endl;
                 gtVec = {0, 0};
                 return gtVec;
             }
+            gtVec.push_back(allele);
         }
     }
 
     return gtVec;
 }
 
-// Record the depth and genotype of a matched tool allele at a population site; return -1 if only one side is reference.
-tuple<int, int> VCFMerge::recall_push(
-    const string chromosome,
-    const uint32_t trueRefStart,
-    const string software,
-    const vector<uint32_t> qryLenVec,
-    const vector<int> gtVec,
-    const int gt,
-    const float depth,
-    uint32_t j,
-    uint32_t k,
-    uint32_t l,
-    int64_t & indexLeft,
-    int64_t & indexRight
-)
-{
-    if (mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome].find(trueRefStart) == mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome].end()) {
-        mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart];
-    }
-    if (mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart].find(software) == mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart].end()) {
-        vector<float> depthVecTmp(qryLenVec.size());
-        vector<int> gtVecTmp(qryLenVec.size());
-        mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart][software] = make_tuple(depthVecTmp, gtVecTmp);
-    }
+namespace {
 
-    if ((gt != 0 && l == 0) || (gt == 0 && l != 0)) {
-        return make_tuple(-1, j);
-    } else {
-        get<0>(mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart][software])[j] = depth;
-        get<1>(mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart][software])[j] = l;
+// Return a different population ALT for each called ALT (best total score, then distances; one record before several), or empty.
+vector<AllelePair> place_call(const vector<AllelePair>& pairVec, size_t alleleNum) {
+    auto better = [](const AllelePair* x, const AllelePair* y) {
+        return make_tuple(x->score, -int64_t(x->distance), -int64_t(x->posDistance)) > make_tuple(y->score, -int64_t(y->distance), -int64_t(y->posDistance));
+    };
+    vector<AllelePair> bestVec;
+    tuple<double, int64_t, int64_t> bestKey(0.0, 0, 0);  // (total score, -change distance, -POS distance): larger is better
 
-        indexLeft = k;
-        indexRight = k;
-
-        if (j == 0 && gt == gtVec[1]) {
-            j++;
-            get<0>(mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart][software])[j] = depth;
-            get<1>(mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome][trueRefStart][software])[j] = l;
+    // ------ Depth-first search over the called ALTs, each limited to its alleleNum best matches (enough for distinct ALTs) ------
+    auto search = [&](vector<vector<const AllelePair*> > choiceVec) {
+        if (any_of(choiceVec.begin(), choiceVec.end(), [](const auto& choices) { return choices.empty(); })) return;
+        for (auto& choices : choiceVec) {
+            stable_sort(choices.begin(), choices.end(), better);
+            if (choices.size() > alleleNum) choices.resize(alleleNum);
         }
-    }
+        vector<const AllelePair*> chosenVec(alleleNum);
+        function<void(size_t)> choose = [&](size_t c) {
+            if (c == alleleNum) {
+                tuple<double, int64_t, int64_t> key(0.0, 0, 0);
+                for (const AllelePair* chosen : chosenVec) {
+                    key = make_tuple(get<0>(key) + chosen->score, get<1>(key) - chosen->distance, get<2>(key) - chosen->posDistance);
+                }
+                if (bestVec.empty() || key > bestKey) {
+                    bestKey = key;
+                    bestVec.clear();
+                    for (const AllelePair* chosen : chosenVec) bestVec.push_back(*chosen);
+                }
+                return;
+            }
+            for (const AllelePair* choice : choiceVec[c]) {
+                const bool taken = any_of(chosenVec.begin(), chosenVec.begin() + c, [&](const AllelePair* chosen) {
+                    return chosen->pos == choice->pos && chosen->alt == choice->alt;
+                });
+                if (taken) continue;
+                chosenVec[c] = choice;
+                choose(c + 1);
+            }
+        };
+        choose(0);
+    };
 
-    return make_tuple(0, j);
+    // ------ One record first, then all records ------
+    map<uint32_t, vector<vector<const AllelePair*> > > recordChoiceMap;  // map<POS, matches of each called ALT>
+    vector<vector<const AllelePair*> > allChoiceVec(alleleNum);
+    for (const AllelePair& allelePair : pairVec) {
+        auto& choiceVec = recordChoiceMap[allelePair.pos];
+        choiceVec.resize(alleleNum);
+        choiceVec[allelePair.call].push_back(&allelePair);
+        allChoiceVec[allelePair.call].push_back(&allelePair);
+    }
+    for (const auto& [pos, choiceVec] : recordChoiceMap) search(choiceVec);
+    if (bestVec.empty()) search(allChoiceVec);
+    return bestVec;
 }
 
-// Match every allele of one tool to population sites by position and length tolerance.
-void VCFMerge::vcf_merge(
+}
+
+// Merge one tool: place each call on population ALTs (pair_call_alleles, place_call); a population site keeps the tool's better call.
+void VCFMerge::merge_tool_calls(
     softwareVcfStruct & softvcfStructure
 ) {
-    vector<string> chromosomeVec;
-    string software = softvcfStructure.software;
+    const string& software = softvcfStructure.software;
 
     log_stream() << "Merging: " << software << ".\n";
 
-    for (auto iter = mergeVcfStruct_.startMap.begin(); iter != mergeVcfStruct_.startMap.end(); iter++) {
-        chromosomeVec.push_back(iter->first);
-    }
-
-    // ------ Candidate population sites within 10 bp (both alleles < 50 bp) or 200 bp ------
-    for (const auto& [chromosome, startVec] : softvcfStructure.startMap) {
-        const vector<uint32_t>& refLenVec = softvcfStructure.refLenMap[chromosome];
-        const vector<vector<uint32_t> >& qryLenVecVec = softvcfStructure.qryLenVecVecMap[chromosome];
-        const vector<vector<int> >& gtVecVec = softvcfStructure.gtVecMap[chromosome];
-        const vector<vector<float> >& depthVecVec = softvcfStructure.depthVecMap[chromosome];
-
-        if (mergeVcfStruct_.recallSoftwareGtDepVecMap.find(chromosome) == mergeVcfStruct_.recallSoftwareGtDepVecMap.end()) {
-            mergeVcfStruct_.recallSoftwareGtDepVecMap[chromosome];
-        }
-
-        if (find(chromosomeVec.begin(), chromosomeVec.end(), chromosome) == chromosomeVec.end()) {
+    for (const auto& [chromosome, posVec] : softvcfStructure.posMap) {
+        if (mergeVcfStruct_.alleleStartMap.find(chromosome) == mergeVcfStruct_.alleleStartMap.end()) {
             throw runtime_error("chromosome is not present in '" + trueVcf_ + "' -> " + chromosome);
-        } else {
-            const vector<uint32_t>& mergeRefStartVec = mergeVcfStruct_.startMap[chromosome];
-            const vector<uint32_t>& mergeRefLenVec = mergeVcfStruct_.refLenMap[chromosome];
-            const vector<vector<uint32_t> >& mergeQryLenVecVec = mergeVcfStruct_.qryLenVecVecMap[chromosome];
+        }
+        auto& siteMap = mergeVcfStruct_.siteCallMap[chromosome];
+        const vector<vector<int> >& gtVecVec = softvcfStructure.gtVecMap[chromosome];
+        const vector<float>& depthVec = softvcfStructure.callDepthMap[chromosome];
+        const string& alleleText = softvcfStructure.alleleTextMap[chromosome];
+        const vector<size_t>& alleleEndVec = softvcfStructure.alleleEndMap[chromosome];
 
-            for (size_t i = 0; i < startVec.size(); i++) {
-                uint32_t refStart = startVec[i];
-                uint32_t refLen = refLenVec[i];
-                vector<uint32_t> qryLenVec = qryLenVecVec[i];
-                vector<int> gtVec = gtVecVec[i];
-                vector<float> depthVec = depthVecVec[i];
+        for (size_t i = 0; i < posVec.size(); i++) {
+            const vector<int>& gtVec = gtVecVec[i];
 
-                int64_t indexLeft = -1;
-                int64_t indexRight = -1;
+            // ------ Distinct called ALTs (* and ALT = REF are no change) ------
+            const size_t textStart = i == 0 ? 0 : alleleEndVec[i - 1];
+            vector<Allele> alleleVec = make_alleles(posVec[i], string_view(alleleText.data() + textStart, alleleEndVec[i] - textStart));
+            vector<pair<int, Allele> > callAlleleVec;  // (ALT index, allele)
+            for (const int gt : set<int>(gtVec.begin(), gtVec.end())) {
+                if (gt > 0 && alleleVec[gt - 1].kind != 'N') callAlleleVec.emplace_back(gt, std::move(alleleVec[gt - 1]));
+            }
+            if (callAlleleVec.empty()) continue;
 
-                for (size_t j = 0; j < qryLenVec.size(); j++) {
-                    uint32_t qryLen = qryLenVec[j];
-                    int gt = gtVec[j];
-                    float depth = depthVec[j];
+            // ------ One call per population record: its allele on each haplotype (others 0) and the call's depth ------
+            map<uint32_t, SiteCall> siteCallByPos;
+            vector<AllelePair> placedVec = place_call(pair_call_alleles(chromosome, callAlleleVec, true), callAlleleVec.size());
+            if (placedVec.empty()) placedVec = place_call(pair_call_alleles(chromosome, callAlleleVec, false), callAlleleVec.size());
+            for (const AllelePair& placed : placedVec) {
+                SiteCall& siteCall = siteCallByPos[placed.pos];
+                if (siteCall.gtVec.empty()) {
+                    siteCall.gtVec.assign(gtVec.size(), 0);
+                    siteCall.depth = depthVec[i];
+                }
+                for (size_t j = 0; j < gtVec.size(); j++) {
+                    if (gtVec[j] == callAlleleVec[placed.call].first) siteCall.gtVec[j] = placed.alt;
+                }
+                const size_t placedHere = count_if(placedVec.begin(), placedVec.end(), [&](const AllelePair& p) { return p.pos == placed.pos; });
+                siteCall.score += placed.score / placedHere;
+                siteCall.distance += placed.distance;
+                siteCall.size = max(siteCall.size, callAlleleVec[placed.call].second.size);
+            }
 
-                    if (indexLeft == -1 && indexRight == -1) {
-                        if (refLen <= 49 && qryLen <= 49) {
-                            indexLeft = search_Binary_left(mergeRefStartVec, (refStart-10));
-                            indexRight = search_Binary_right(mergeRefStartVec, (refStart+10));
-                        } else {
-                            indexLeft = search_Binary_left(mergeRefStartVec, (refStart-200));
-                            indexRight = search_Binary_right(mergeRefStartVec, (refStart+200));
-                        }
-
-                        if (indexLeft < 0 || indexRight >= static_cast<int64_t>(mergeRefStartVec.size())) {
-                            throw runtime_error("out of index, please check the data or code.");
-                        }
-                    }
-
-                    // ------ Match by variant class: breakpoint distance and 25% length difference ------
-                    for (int64_t k = indexLeft; k <= indexRight; k++) {
-                        vector<uint32_t> mergeQryLenVec = mergeQryLenVecVec[k];
-                        uint32_t trueRefLen = mergeRefLenVec[k];
-                        uint32_t trueRefStart = mergeRefStartVec[k];
-
-                        vector<uint32_t> trueSeqLenVec;
-                        trueSeqLenVec.push_back(trueRefLen);
-                        trueSeqLenVec.insert(trueSeqLenVec.end(), mergeQryLenVec.begin(), mergeQryLenVec.end());
-
-                        if (mergeQryLenVec.size() == 0) {
-                            throw runtime_error("mergeQryLenVec.size() == 0 -> " + chromosome
-                                + " " + to_string(mergeRefStartVec[k]));
-                        }
-
-                        for (size_t l = 0; l < trueSeqLenVec.size(); l++) {
-                            uint32_t trueQryLen = trueSeqLenVec[l];
-
-                            if (refLen >= 50 && qryLen < 50) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart)) <= 200) &&
-                                    (abs((static_cast<int32_t>(refStart + refLen) - static_cast<int32_t>(trueRefStart + trueRefLen)) <= 200)) &&
-                                    ((abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / (float)trueRefLen) <= 0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            } else if (refLen < 50 && qryLen >= 50) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=200) &&
-                                    (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=200) &&
-                                    ((abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen))/(float)trueQryLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            }
-                            else if (refLen >= 50 && qryLen >= 50) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=200) &&
-                                    (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=200) &&
-                                    ((abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen))/(float)trueRefLen)<=0.25) &&
-                                    ((abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen))/(float)trueQryLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            } else if (refLen == 1 && qryLen == 1) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=1) &&
-                                    (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=1) &&
-                                    ((abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen))/(float)trueRefLen)<=0.25) &&
-                                    ((abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen))/(float)trueQryLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            } else if (refLen >= 3 && qryLen <= 2) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=10) &&
-                                (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=10) &&
-                                ((abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen))/(float)trueRefLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            } else if (refLen <= 2 && qryLen >= 3) {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=10) &&
-                                (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=10) &&
-                                ((abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen))/(float)trueQryLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            } else {
-                                if ((abs(static_cast<int32_t>(refStart) - static_cast<int32_t>(trueRefStart))<=1) &&
-                                (abs(static_cast<int32_t>(refStart+refLen)-static_cast<int32_t>(trueRefStart+trueRefLen))<=1) &&
-                                ((abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen))/(float)trueRefLen)<=0.25) &&
-                                ((abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen))/(float)trueQryLen)<=0.25))
-                                {
-                                    int recall_state;
-                                    tie(recall_state, j) = recall_push(
-                                        chromosome,
-                                        trueRefStart,
-                                        software,
-                                        qryLenVec,
-                                        gtVec,
-                                        gt,
-                                        depth,
-                                        j,
-                                        k,
-                                        l,
-                                        indexLeft,
-                                        indexRight
-                                    );
-
-                                    if (recall_state == -1)
-                                    {
-                                        continue;
-                                    }
-
-                                    goto stop;
-                                }
-                            }
-                        }
-                    }
-                    stop:;
+            // ------ The better call keeps a site: higher mean score, then smaller distance, then larger size, then the earlier call ------
+            for (auto& [pos, siteCall] : siteCallByPos) {
+                const auto [slotIter, added] = siteMap[pos].try_emplace(software, siteCall);
+                const SiteCall& kept = slotIter->second;
+                if (!added && make_tuple(siteCall.score, -int64_t(siteCall.distance), siteCall.size) > make_tuple(kept.score, -int64_t(kept.distance), kept.size)) {
+                    slotIter->second = std::move(siteCall);
                 }
             }
         }
     }
 }
 
-// Return the length difference between the last non-reference allele of gtVec and REF.
-int64_t VCFMerge::sv_length_select(
-    const string & vcfInfo,
-    const vector<int> & gtVec
-) {
-    int64_t svLength = 0;
+// Return the match_alleles pairs of called and population ALTs within the windows (sameChangeOnly: records with every called change).
+vector<AllelePair> VCFMerge::pair_call_alleles(
+    const string & chromosome,
+    const vector<pair<int, Allele> > & callAlleleVec,
+    bool sameChangeOnly
+) const {
+    const auto& baseInfoMap = mergeVcfStruct_.BaseInfoTupMap.at(chromosome);
+    const vector<tuple<uint32_t, uint32_t, int> >& alleleStartVec = mergeVcfStruct_.alleleStartMap.at(chromosome);
+    map<uint32_t, vector<Allele> > baseAlleleMap;  // map<POS, ALTs of the population record>, parsed once
+    vector<AllelePair> pairVec;
 
-    vector<string> vcfInfoVec = split(vcfInfo, "\t");
+    for (size_t c = 0; c < callAlleleVec.size(); c++) {
+        const Allele& callAllele = callAlleleVec[c].second;
+        const uint64_t window = callAllele.window(match_);
+        auto startIter = lower_bound(alleleStartVec.begin(), alleleStartVec.end(),
+            make_tuple(static_cast<uint32_t>(callAllele.start > window ? callAllele.start - window : 0), 0u, 0));
+        for (; startIter != alleleStartVec.end() && get<0>(*startIter) <= callAllele.start + window; ++startIter) {
+            const auto& [baseStart, basePos, m] = *startIter;
+            auto [baseIter, added] = baseAlleleMap.try_emplace(basePos);
+            if (added) baseIter->second = make_alleles(basePos, get<0>(baseInfoMap.at(basePos)));
+            const Allele& baseAllele = baseIter->second[m - 1];
 
-    uint32_t refLen;
-    vector<uint32_t> qryLenVec;
-    tie(refLen, qryLenVec) = get_hap_len(
-        vcfInfoVec[2],
-        vcfInfoVec[3],
-        vcfInfoVec[4],
-        gtVec,
-        "hap"
-    );
-
-    for (size_t i = 0; i < gtVec.size(); i++) {
-        if (gtVec[i] == 0) {
-            continue;
-        }
-        else {
-            svLength = static_cast<int64_t>(qryLenVec[i] - refLen);
+            const bool sameChange = !baseAllele.symbolic && baseAllele.start == callAllele.start
+                && baseAllele.changed_ref() == callAllele.changed_ref() && baseAllele.changed_alt() == callAllele.changed_alt();
+            if (sameChangeOnly && !sameChange) continue;
+            const double score = match_alleles(baseAllele, callAllele, match_);
+            if (score <= 0 || (sameChangeOnly && score < MAX_MATCH_SCORE)) continue;
+            const uint32_t callPos = callAllele.pos + 1;
+            pairVec.push_back({basePos, m, c, score, max(baseStart, callAllele.start) - min(baseStart, callAllele.start),
+                max(basePos, callPos) - min(basePos, callPos)});
         }
     }
 
-    return svLength;
+    // ------ sameChangeOnly: keep the records having the same change for every called ALT ------
+    if (sameChangeOnly) {
+        map<uint32_t, set<size_t> > callsByPos;  // map<population POS, called ALTs with the same change there>
+        for (const AllelePair& allelePair : pairVec) callsByPos[allelePair.pos].insert(allelePair.call);
+        pairVec.erase(remove_if(pairVec.begin(), pairVec.end(), [&](const AllelePair& allelePair) {
+            return callsByPos[allelePair.pos].size() < callAlleleVec.size();
+        }), pairVec.end());
+    }
+    return pairVec;
 }
 
 // Choose the tool whose genotype is kept at a site; return an empty string to drop the site.
 string VCFMerge::filter_rule(
-    vector<vector<int> > & gtAllVec,
-    vector<string> & softwareVec,
-    vector<float> & depthNorVec,
+    const vector<vector<int> > & gtAllVec,
+    const vector<string> & softwareVec,
+    const vector<float> & depthNorVec,
+    uint32_t pos,
     const string & vcfInfo
-) {
-    if (mMode == "all") {
-        if (softwareNum_ >= 2 && softwareVec.size() < 2) {
-            return "";
-        }
+) const {
+    if (mMode == "all" && softwareNum_ >= 2 && softwareVec.size() < 2) {
+        return "";
     }
 
-    vector<string> bestSoftwareVec{};
-    string selectSoftware;
-    int64_t svLength{};
-    int gtFrequency = 0;
-
-    // ------ Depth closest to the tool mean, most frequent genotype ------
+    // ------ Depth closest to the tool mean, most frequent genotype (unphased: alleles compared in any order; first tool on a tie) ------
     float selectDepth = 10000.0;
-    int selectDepthIdx = 0;
+    size_t selectDepthIdx = 0;
     for (size_t i = 0; i < depthNorVec.size(); i++) {
         if (abs(depthNorVec[i]) < selectDepth) {
             selectDepth = abs(depthNorVec[i]);
@@ -799,47 +606,28 @@ string VCFMerge::filter_rule(
         }
     }
 
-    for (size_t i = 0; i < gtAllVec.size(); i++) {
-        svLength = sv_length_select(
-            vcfInfo,
-            gtAllVec[i]
-        );
-
-        if (count(gtAllVec.begin(), gtAllVec.end(), gtAllVec[i]) > gtFrequency) {
-            gtFrequency = count(gtAllVec.begin(), gtAllVec.end(), gtAllVec[i]);
+    vector<vector<int> > sortedGtVec = gtAllVec;
+    for (vector<int>& gtVec : sortedGtVec) {
+        sort(gtVec.begin(), gtVec.end());
+    }
+    size_t bestIdx = 0;
+    int gtFrequency = 0;
+    for (size_t i = 0; i < sortedGtVec.size(); i++) {
+        const int frequency = count(sortedGtVec.begin(), sortedGtVec.end(), sortedGtVec[i]);
+        if (frequency > gtFrequency) {
+            gtFrequency = frequency;
+            bestIdx = i;
         }
     }
 
-    for (size_t i = 0; i < gtAllVec.size(); i++) {
-        if (count(gtAllVec.begin(), gtAllVec.end(), gtAllVec[i]) == gtFrequency) {
-            bestSoftwareVec.push_back(softwareVec[i]);
-        }
+    // ------ Selection rule by mode and variant size (size class from the last tool in name order) ------
+    if (mMode == "specific") return gtFrequency < 2 ? softwareVec[selectDepthIdx] : softwareVec[bestIdx];
+    if (softwareNum_ == 1) return softwareVec[bestIdx];
+    if (llabs(largest_length_change(make_alleles(pos, vcfInfo), gtAllVec.back())) < SV_SIZE) {
+        if (softwareNum_ == 2 && paragraphInputBool_) return softwareVec[selectDepthIdx];
+        return gtFrequency < 2 ? "" : softwareVec[bestIdx];
     }
-    // ------ Selection rule by variant size and mode ------
-    if (-49 <= svLength && svLength <= 49) {
-        if (mMode == "specific") {
-            selectSoftware = (gtFrequency < 2) ? softwareVec[selectDepthIdx] : bestSoftwareVec[0];
-        } else {
-            if (softwareNum_ == 1) {
-                selectSoftware = bestSoftwareVec[0];
-            } else if (softwareNum_ == 2 && paragraphInputBool_) {
-                selectSoftware = softwareVec[selectDepthIdx];
-            } else {
-                selectSoftware = (gtFrequency < 2) ? "" : bestSoftwareVec[0];
-            }
-        }
-    } else {
-        if (mMode == "specific") {
-            selectSoftware = (gtFrequency < 2) ? softwareVec[selectDepthIdx] : bestSoftwareVec[0];
-        } else {
-            if (softwareNum_ == 1) {
-                selectSoftware = bestSoftwareVec[0];
-            } else {
-                selectSoftware = (gtFrequency < 2) ? softwareVec[selectDepthIdx] : bestSoftwareVec[0];
-            }
-        }
-    }
-    return selectSoftware;
+    return gtFrequency < 2 ? softwareVec[selectDepthIdx] : softwareVec[bestIdx];
 }
 
 // Pick one genotype per population site; in mode all also find the population sample most similar to this one and return false if none shares a genotype.
@@ -855,14 +643,13 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
     }
 
     // ------ One genotype per site ------
-    for (const auto& [chromosome, startSoftwareInfoMap] : mergeVcfStruct_.recallSoftwareGtDepVecMap) {
-        for (const auto& [refStart, SoftwareInfoMap] : startSoftwareInfoMap) {
+    for (const auto& [chromosome, posSiteCallMap] : mergeVcfStruct_.siteCallMap) {
+        for (const auto& [pos, softwareCallMap] : posSiteCallMap) {
             string informations;
             vector<string> gtVec;
-            tie(informations, gtVec) = mergeVcfStruct_.BaseInfoTupMap[chromosome][refStart];
+            tie(informations, gtVec) = mergeVcfStruct_.BaseInfoTupMap[chromosome][pos];
 
-            string gtTmpTmp = gtVec[mostSimilarSampleIdx_];
-            if (secondBool && (gtTmpTmp == "." || gtTmpTmp == ".|." || gtTmpTmp == "./." || gtTmpTmp == "0" || gtTmpTmp == "0|0" || gtTmpTmp == "0/0")) {
+            if (secondBool && gtVec[mostSimilarSampleIdx_] == "0|0") {  // get_gt_all writes reference and missing genotypes as 0|0
                 continue;
             }
 
@@ -870,11 +657,8 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
             vector<string> softwareVec;
             vector<float> depthSumVec;
             vector<float> depthNorVec;
-            vector<vector<float> > depthVecVec;
 
-            for (const auto& [software, Info] : SoftwareInfoMap) {
-                depthVecVec.push_back(get<0>(Info));
-
+            for (const auto& [software, Info] : softwareCallMap) {
                 float meanDepth;
                 float sd;
                 if (mergeVcfStruct_.depthMap.find(software) != mergeVcfStruct_.depthMap.end()) {
@@ -883,11 +667,10 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
                 } else {
                     throw runtime_error("no coverage information -> " + software);
                 }
-                float depthSumTmp = accumulate(get<0>(Info).begin(), get<0>(Info).end(), 0.0);
-                depthSumVec.push_back(depthSumTmp);
+                depthSumVec.push_back(Info.depth);
 
-                float depthNor = (depthSumTmp - meanDepth) / (float)sd;
-                gtAllVec.push_back(get<1>(Info));
+                float depthNor = (Info.depth - meanDepth) / (float)sd;
+                gtAllVec.push_back(Info.gtVec);
                 softwareVec.push_back(software);
                 depthNorVec.push_back(depthNor);
             }
@@ -896,6 +679,7 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
                 gtAllVec,
                 softwareVec,
                 depthNorVec,
+                pos,
                 informations
             );
 
@@ -905,28 +689,42 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
 
             int softwareIdx = distance(softwareVec.begin(), find(softwareVec.begin(), softwareVec.end(), selectSoftware));
             vector<int> selectGtVec = gtAllVec[softwareIdx];
+            sort(selectGtVec.begin(), selectGtVec.end());  // unphased output: alleles in ascending order
             float selectDepthSumVec = depthSumVec[softwareIdx];
             float selectDepthNor = depthNorVec[softwareIdx];
-            vector<float> selectDepthVec = depthVecVec[softwareIdx];
 
             string selectGt = join(selectGtVec, "/");
             string selectGtTmp = selectGt;
+            auto format_depth = [](float value) {  // 5 characters, or the whole integer part; '.' if undefined (depth SD 0)
+                if (std::isnan(value)) return string(".");
+                const string text = to_string(value);
+                return text.substr(0, max<size_t>(5, text.find('.')));
+            };
             selectGt += ":" + selectSoftware
-                    + ":" + to_string(selectDepthNor).substr(0, 5)
-                    + ":" + to_string(get<0>(mergeVcfStruct_.depthMap[selectSoftware])).substr(0, 5)
-                    + ":" + to_string(selectDepthSumVec).substr(0, 5);
-            outChrStartInfoMap_[chromosome][refStart] = informations + "\t" + selectGt;
+                    + ":" + format_depth(selectDepthSumVec)
+                    + ":" + format_depth(get<0>(mergeVcfStruct_.depthMap[selectSoftware]))
+                    + ":" + format_depth(selectDepthNor);
+            outChrStartInfoMap_[chromosome][pos] = informations + "\t" + selectGt;
 
             if (mMode == "all") {
                 allPassNum++;
                 uint32_t sampleIdx = 0;
                 replace(selectGtTmp.begin(), selectGtTmp.end(), '/', '|');
+                const vector<string> selectAlleleVec = split(selectGtTmp, "|");  // ascending
+                auto numeric_less = [](const string& x, const string& y) { return x.size() != y.size() ? x.size() < y.size() : x < y; };
                 for (const auto& gtTmp : gtVec) {
-                    if (gtTmp == "." || gtTmp == ".|." || gtTmp == "./." || gtTmp == "0" || gtTmp == "0|0" || gtTmp == "0/0") {
+                    if (gtTmp == "0|0") {
                         sampleIdx++;
                         continue;
                     }
-                    if (selectGtTmp == gtTmp) {
+                    // ------ The population genotype holds the selected alleles in any order ------
+                    bool sameAlleles = gtTmp == selectGtTmp;
+                    if (!sameAlleles && gtTmp.size() == selectGtTmp.size()) {
+                        vector<string> alleleVec = split(gtTmp, "|");
+                        sort(alleleVec.begin(), alleleVec.end(), numeric_less);
+                        sameAlleles = alleleVec == selectAlleleVec;
+                    }
+                    if (sameAlleles) {
                         auto& emplacedValue = sampleIdxNumMap.emplace(sampleIdx, 0).first->second;
                         emplacedValue++;
                     }
@@ -952,7 +750,9 @@ bool VCFMerge::vcf_merge_filter(bool secondBool)
         }
         diagnostic_stream() << fixed << setprecision(2);
         log_stream() << "The sample most similar to the '" << sampleName_ << "' is: '" << mergeVcfStruct_.sampleNameVec[maxKey] << "(" << maxValue / (float)allPassNum << ")'" << endl;
-        log_stream() << "If you firmly believe that '" << sampleName_ << "' and '" << mergeVcfStruct_.sampleNameVec[maxKey] << "' belong to closely related varieties, then you can utilize the upcomming high-confidence VCF file." << endl;
+        if (!mOutputFileName.empty()) {
+            log_stream() << "If you firmly believe that '" << sampleName_ << "' and '" << mergeVcfStruct_.sampleNameVec[maxKey] << "' belong to closely related varieties, then you can utilize the upcoming high-confidence VCF file." << endl;
+        }
         diagnostic_stream() << defaultfloat << setprecision(6);
         mostSimilarSampleIdx_ = maxKey;
     }

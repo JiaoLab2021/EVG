@@ -1,10 +1,14 @@
 #include "../include/graphvcf_options.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <climits>
+#include <cmath>
 #include <getopt.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "../include/HelpPrinter.hpp"
 #include "../include/ProgramMetadata.hpp"
@@ -14,26 +18,25 @@ using namespace std;
 
 namespace graphvcf {
 
-// Print the commands and program information.
 void print_help(const char* executable) {
-    diagnostic_stream() << "Usage: " << executable << " <command> [options]\n\n"
-                        << "Convert, merge, evaluate and summarise VCF files for genome graph genotyping.\n\n"
-                        << "Version: " << program::version << '\n'
-                        << "Date: " << program::build_date << '\n'
-                        << "Author: " << program::author << '\n'
-                        << "Contact: " << program::email << "\n\n";
+    diagnostic_stream() << "Usage: " << executable << " <command> [options]\n\n";
+    diagnostic_stream() << "Convert, merge, evaluate and summarise VCF files for genome graph genotyping.\n\n";
+    diagnostic_stream() << "Version: " << program::version << '\n';
+    diagnostic_stream() << "Date: " << program::build_date << '\n';
+    diagnostic_stream() << "Author: " << program::author << '\n';
+    diagnostic_stream() << "Contact: " << program::email << "\n\n";
 
     HelpPrinter help;
     help.section("Commands");
-    help.line("convert", "", "convert a VCF file to the input format of the genome graph tools");
-    help.line("merge", "", "merge the VCF files of one sample genotyped by several genome graph tools");
-    help.line("recall", "", "evaluate genotyping results against a truth VCF file");
-    help.line("split", "", "split a VCF file by variant type or by the number of nearby SNPs and indels");
-    help.line("breakpoint", "", "shift variant start positions by a fixed number of bases");
-    help.line("count", "", "count alleles by variant type and length");
-    help.line("filter", "", "filter SNPs by minor allele frequency and missing rate");
-    help.line("delly2vcf", "", "convert a DELLY VCF file to a VCF file with REF and ALT sequences");
-    help.line("win", "", "count variants in sliding windows along each chromosome");
+    help.line("convert", "", "prepare a VCF for the genome graph tools");
+    help.line("merge", "", "merge the genotypes of one sample from several tools");
+    help.line("recall", "", "evaluate genotypes against a truth VCF");
+    help.line("split", "", "split a VCF by variant type or by SNPs/indels near SVs");
+    help.line("breakpoint", "", "shift variant start positions");
+    help.line("count", "", "count alleles by type and length");
+    help.line("filter", "", "filter SNPs by allele frequency and missing rate");
+    help.line("delly2vcf", "", "add REF and ALT sequences to a DELLY VCF");
+    help.line("win", "", "count variants in sliding windows");
     help.blank();
     help.section("General options");
     help.line("-h, --help", "", "show this help");
@@ -43,50 +46,91 @@ void print_help(const char* executable) {
 
 namespace {
 
-// Return an option as shown in the help: "-x" for a letter code, "--name" for a long-only (digit) code.
 string option_name(const struct option* long_options, int code) {
-    if (isalpha(code)) return string("-") + static_cast<char>(code);
+    if (code < 128 && isalpha(code)) return string("-") + static_cast<char>(code);
     for (const struct option* entry = long_options; entry->name != nullptr; ++entry) {
         if (entry->val == code) return string("--") + entry->name;
     }
     return string(1, static_cast<char>(code));
 }
 
-// Parse a thread count: digits only, 1 to 256; throw std::logic_error otherwise.
-uint32_t parse_threads(const char* text) {
+uint32_t parse_uint(const char* text, uint32_t minValue, uint32_t maxValue) {
     const string value(text);
-    if (value.empty() || value.find_first_not_of("0123456789") != string::npos) throw invalid_argument("threads");
-    if (value.size() > 9) throw out_of_range("threads");
-    const unsigned long threads = stoul(value);
-    if (threads < 1 || threads > 256) throw out_of_range("threads");
-    return static_cast<uint32_t>(threads);
+    if (value.empty() || value.find_first_not_of("0123456789") != string::npos) throw invalid_argument(value);
+    const unsigned long number = stoul(value);
+    if (number < minValue || number > maxValue) throw out_of_range(value);
+    return static_cast<uint32_t>(number);
 }
 
-// Add the -t line (or --threads when -t is taken) with the default thread count.
+uint32_t parse_threads(const char* text) { return parse_uint(text, 1, INT_MAX); }
+
+uint32_t parse_similarity(const char* text) {
+    size_t used = 0;
+    const double value = stod(text, &used);
+    if (text[used] != '\0' || !(value >= 0 && value <= 1)) throw out_of_range(text);
+    return static_cast<uint32_t>(lround(value * SIMILARITY_SCALE));
+}
+
 void add_threads_help(HelpPrinter& help, const string& option = "-t, --threads") {
     help.line(option, "INT", "number of threads [" + to_string(GraphvcfConfig().threads) + "]");
 }
 
-// Print the convert help.
+// ------ Allele matching options of merge and recall (shown by -H) ------
+enum : int { MATCH_SMALL_DIST = 256, MATCH_SV_DIST, MATCH_SV_SIZE, MATCH_SV_SEQ, MATCH_SV_SEQ_MAX };
+
+vector<struct option> with_match_options(vector<struct option> options) {
+    options.insert(options.end(), {
+        {"small-dist", required_argument, 0, MATCH_SMALL_DIST},
+        {"sv-dist", required_argument, 0, MATCH_SV_DIST},
+        {"sv-size", required_argument, 0, MATCH_SV_SIZE},
+        {"sv-seq", required_argument, 0, MATCH_SV_SEQ},
+        {"sv-seq-max", required_argument, 0, MATCH_SV_SEQ_MAX},
+        {0, 0, 0, 0}
+    });
+    return options;
+}
+
+void parse_match_option(int c, const char* text, MatchOptions& match) {
+    switch (c) {
+    case MATCH_SMALL_DIST: match.smallDistance = parse_uint(text, 0, UINT32_MAX); break;
+    case MATCH_SV_DIST: match.svDistance = parse_uint(text, 0, UINT32_MAX); break;
+    case MATCH_SV_SIZE: match.sizeSimilarity = parse_similarity(text); break;
+    case MATCH_SV_SEQ: match.seqSimilarity = parse_similarity(text); break;
+    case MATCH_SV_SEQ_MAX: match.maxSeqLength = parse_uint(text, 0, UINT32_MAX); break;
+    }
+}
+
+void add_match_help(HelpPrinter& help) {
+    const MatchOptions d;
+    auto fraction = [](uint32_t similarity) { ostringstream text; text << double(similarity) / SIMILARITY_SCALE; return text.str(); };
+    help.section("Allele matching");
+    help.line("--small-dist", "INT", "max distance between small variants [" + to_string(d.smallDistance) + "]");
+    help.line("--sv-dist", "INT", "max breakpoint distance between SVs [" + to_string(d.svDistance) + "]");
+    help.line("--sv-size", "FLOAT", "min SV size similarity [" + fraction(d.sizeSimilarity) + "]");
+    help.line("--sv-seq", "FLOAT", "min SV sequence similarity [" + fraction(d.seqSimilarity) + "]");
+    help.line("--sv-seq-max", "INT", "no sequence check for SVs longer than INT [" + to_string(d.maxSeqLength) + "]");
+    help.blank();
+}
+
 void help_convert(const char* executable) {
     const ConvertOptions defaults;
     ostringstream maf, geno;
     maf << defaults.maf;
     geno << defaults.missing_rate;
 
-    diagnostic_stream() << "Usage: " << executable << " convert -r FILE -v FILE [options]\n\n"
-                        << "convert a VCF file to the input format of the genome graph tools\n\n";
+    diagnostic_stream() << "Usage: " << executable << " convert -r FILE -v FILE [options]\n\n";
+    diagnostic_stream() << "prepare a VCF for the genome graph tools (also writes ./CHROMOSOME.NAME)\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
-    help.line("-r, --reference", "FILE", "reference FASTA, plain or gzip");
+    help.line("-r, --reference", "FILE", "reference FASTA");
     help.line("-v, --vcf", "FILE", "input VCF");
-    help.line("-o, --out", "FILE", "output VCF, gzip if the name contains .gz; CHROMOSOME.NAME is also written to the current directory [" + defaults.output_file + "]");
+    help.line("-o, --out", "FILE", "output VCF [" + defaults.output_file + "]");
     help.blank();
     help.section("Filtering");
-    help.line("-l, --length", "INT", "read length; skip variants starting before this position, values above 1000 turn this off [" + to_string(defaults.read_length) + "]");
-    help.line("--maf", "FLOAT", "drop SNPs whose minor allele frequency among called alleles is below FLOAT; the SNP filter runs only when --maf > 0 and --geno < 1 [" + maf.str() + "]");
-    help.line("--geno", "FLOAT", "drop SNPs with missing rate above FLOAT; when the SNP filter runs, SNPs with fewer than 2 called samples are dropped too [" + geno.str() + "]");
+    help.line("-l, --length", "INT", "skip variants starting before INT (> 1000: off) [" + to_string(defaults.read_length) + "]");
+    help.line("--maf", "FLOAT", "min SNP minor allele frequency (needs --geno < 1) [" + maf.str() + "]");
+    help.line("--geno", "FLOAT", "max SNP missing rate (needs --maf > 0) [" + geno.str() + "]");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -94,96 +138,70 @@ void help_convert(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Print the merge help.
-void help_merge(const char* executable) {
+void help_merge(const char* executable, bool all = false) {
     const MergeOptions defaults;
 
-    diagnostic_stream() << "Usage: " << executable << " merge -v FILE -n STR [options]\n\n"
-                        << "merge the VCF files of one sample genotyped by several genome graph tools\n\n";
+    diagnostic_stream() << "Usage: " << executable << " merge -v FILE -i [NAME=]FILE ... -n STR [options]\n\n";
+    diagnostic_stream() << "merge the genotypes of one sample from several tools\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
-    help.line("-v, --vcf", "FILE", "population VCF used for genotyping; every input VCF must be sorted");
-    help.line("--VG-MAP", "FILE", "VG-MAP output VCF");
-    help.line("--VG-Giraffe", "FILE", "VG-Giraffe output VCF");
-    help.line("--GraphAligner", "FILE", "GraphAligner output VCF");
-    help.line("--Paragraph", "FILE", "Paragraph output VCF");
-    help.line("--BayesTyper", "FILE", "BayesTyper output VCF");
-    help.line("--GraphTyper2", "FILE", "GraphTyper2 output VCF");
-    help.line("--PanGenie", "FILE", "PanGenie output VCF");
-    help.line("-n, --name", "STR", "sample name, a sample column of the tool VCFs");
-    help.line("-o, --out", "FILE", "output VCF, gzip if the name contains .gz [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
+    help.line("-v, --vcf", "FILE", "population VCF used for genotyping");
+    help.line("-i, --input", "[NAME=]FILE", "genotyped VCFs, one per tool [NAME from the header]");
+    help.line("-n, --name", "STR", "sample name");
+    help.line("-o, --out", "FILE", "output VCF (-m all also writes high-confidence h.<out>) [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
     help.blank();
     help.section("Merging");
-    help.line("-m, --mode", "STR", "all (population VCF; also writes the high-confidence h.<out>) or specific (sample-specific VCF) [" + defaults.mode + "]");
+    help.line("-m, --mode", "STR", "all (population -v) or specific (sample-specific -v) [" + defaults.mode + "]");
     help.blank();
+    if (all) add_match_help(help);
     help.section("General options");
     add_threads_help(help);
     help.line("-h, --help", "", "show this help");
+    help.line("-H", "", "show all options");
     help.print(diagnostic_stream());
 }
 
-// Print the recall help.
-void help_recall(const char* executable) {
+void help_recall(const char* executable, bool all = false) {
     const RecallOptions defaults;
 
-    diagnostic_stream() << "Usage: " << executable << " recall -t FILE -e FILE [options]\n\n"
-                        << "evaluate genotyping results against a truth VCF file\n\n";
+    diagnostic_stream() << "Usage: " << executable << " recall -t FILE -e FILE [options]\n\n";
+    diagnostic_stream() << "evaluate genotypes against a truth VCF\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
-    help.line("-t, --vcf1", "FILE", "truth VCF, sorted");
-    help.line("-e, --vcf2", "FILE", "VCF to evaluate, sorted; results are written to the current directory");
+    help.line("-t, --vcf1", "FILE", "truth VCF");
+    help.line("-e, --vcf2", "FILE", "VCF to evaluate (results go to the current directory)");
     help.blank();
     help.section("Evaluation");
-    help.line("-m, --model", "STR", "evaluation mode: recall, genotype or gramtools (convert gramtools output, then genotype) [" + defaults.model + "]");
-    help.line("-s, --score-field", "STR", "VCF field used as the ROC score: FORMAT.<name> or INFO.<name> [" + (defaults.score_field.empty() ? string("none") : defaults.score_field) + "]");
-    help.line("-r, --roc", "STR", "calls counted as true in the ROC: recall (matched site) or genotype (matched genotype) [" + defaults.roc_type + "]");
+    help.line("-m, --model", "STR", "recall, genotype (same POS only) or gramtools [" + defaults.model + "]");
+    help.line("-s, --score-field", "STR", "ROC score: FORMAT.<name> or INFO.<name> [" + (defaults.score_field.empty() ? string("none") : defaults.score_field) + "]");
+    help.line("-r, --roc", "STR", "ROC true calls: recall (matched) or genotype [" + defaults.roc_type + "]");
     help.blank();
+    if (all) add_match_help(help);
     help.section("General options");
     add_threads_help(help, "--threads");
     help.line("-h, --help", "", "show this help");
+    help.line("-H", "", "show all options");
     help.print(diagnostic_stream());
 }
 
-// Print the split help.
 void help_split(const char* executable) {
     const SplitOptions defaults;
 
-    diagnostic_stream() << "Usage: " << executable << " split -v FILE [options]\n\n"
-                        << "split a VCF file by variant type or by the number of nearby SNPs and indels\n\n";
-
-    HelpPrinter help;
-    help.section("Input/output");
-    help.line("-v, --vcf", "FILE", "input VCF, sorted");
-    help.line("-V, --basevcf", "FILE", "VCF giving the SNP and indel positions for -m number [same as -v]");
-    help.line("-p, --prefix", "STR", "output prefix [" + defaults.prefix + "]");
-    help.blank();
-    help.section("Splitting");
-    help.line("-m, --mode", "STR", "type (SNP+indel+ins+del, inv, dup, other) or number (count of SNPs and indels near each SV) [" + defaults.mode + "]");
-    help.line("-l, --length", "INT", "distance from the SV breakpoints searched for SNPs and indels in -m number [" + to_string(defaults.length) + "]");
-    help.line("-f, --filter", "", "skip records whose FILTER is not PASS; take the ALT allele from the genotype instead of the first ALT");
-    help.blank();
-    help.section("General options");
-    add_threads_help(help);
-    help.line("-h, --help", "", "show this help");
-    help.print(diagnostic_stream());
-}
-
-// Print the breakpoint help.
-void help_breakpoint(const char* executable) {
-    const BreakpointOptions defaults;
-
-    diagnostic_stream() << "Usage: " << executable << " breakpoint -v FILE [options]\n\n"
-                        << "shift variant start positions by a fixed number of bases\n\n";
+    diagnostic_stream() << "Usage: " << executable << " split -v FILE [options]\n\n";
+    diagnostic_stream() << "split a VCF by variant type or by SNPs/indels near SVs\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
     help.line("-v, --vcf", "FILE", "input VCF");
-    help.line("-p, --prefix", "STR", "output prefix; writes <prefix>.vcf.gz [" + defaults.prefix + "]");
+    help.line("-V, --basevcf", "FILE", "VCF with the SNPs/indels for -m number [-v]");
+    help.line("-p, --prefix", "STR", "output prefix [" + defaults.prefix + "]");
     help.blank();
-    help.section("Breakpoints");
-    help.line("-s, --size", "INT", "bases subtracted from POS (not below 1); END is recomputed [" + to_string(defaults.error_size) + "]");
+    help.section("Splitting");
+    help.line("-m, --mode", "STR", "type or number (SNPs/indels near each SV) [" + defaults.mode + "]");
+    help.line("-l, --length", "INT", "distance from SV breakpoints for -m number [" + to_string(defaults.length) + "]");
+    help.line("-f, --filter", "", "PASS records only; size from the called ALT");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -191,14 +209,19 @@ void help_breakpoint(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Print the count help.
-void help_count(const char* executable) {
-    diagnostic_stream() << "Usage: " << executable << " count -v FILE [options]\n\n"
-                        << "count alleles by variant type and length\n\n";
+void help_breakpoint(const char* executable) {
+    const BreakpointOptions defaults;
+
+    diagnostic_stream() << "Usage: " << executable << " breakpoint -v FILE [options]\n\n";
+    diagnostic_stream() << "shift variant start positions\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
-    help.line("-v, --vcf", "FILE", "input VCF; the tables are written to stdout");
+    help.line("-v, --vcf", "FILE", "input VCF");
+    help.line("-p, --prefix", "STR", "output prefix [" + defaults.prefix + "]");
+    help.blank();
+    help.section("Breakpoints");
+    help.line("-s, --size", "INT", "bases to move POS left [" + to_string(defaults.error_size) + "]");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -206,24 +229,37 @@ void help_count(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Print the filter help.
+void help_count(const char* executable) {
+    diagnostic_stream() << "Usage: " << executable << " count -v FILE [options]\n\n";
+    diagnostic_stream() << "count alleles by type and length\n\n";
+
+    HelpPrinter help;
+    help.section("Input/output");
+    help.line("-v, --vcf", "FILE", "input VCF (tables go to stdout)");
+    help.blank();
+    help.section("General options");
+    add_threads_help(help);
+    help.line("-h, --help", "", "show this help");
+    help.print(diagnostic_stream());
+}
+
 void help_filter(const char* executable) {
     const FilterOptions defaults;
     ostringstream maf, geno;
     maf << defaults.maf;
     geno << defaults.missing_rate;
 
-    diagnostic_stream() << "Usage: " << executable << " filter -v FILE [options]\n\n"
-                        << "filter SNPs by minor allele frequency and missing rate\n\n";
+    diagnostic_stream() << "Usage: " << executable << " filter -v FILE [options]\n\n";
+    diagnostic_stream() << "filter SNPs by allele frequency and missing rate\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
     help.line("-v, --vcf", "FILE", "input VCF");
-    help.line("-o, --out", "FILE", "output VCF, gzip if the name contains .gz [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
+    help.line("-o, --out", "FILE", "output VCF [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
     help.blank();
     help.section("Filtering");
-    help.line("--maf", "FLOAT", "drop SNPs whose minor allele frequency among called alleles is below FLOAT [" + maf.str() + "]");
-    help.line("--geno", "FLOAT", "drop SNPs with missing rate above FLOAT; SNPs with fewer than 2 called samples are always dropped [" + geno.str() + "]");
+    help.line("--maf", "FLOAT", "min SNP minor allele frequency [" + maf.str() + "]");
+    help.line("--geno", "FLOAT", "max SNP missing rate [" + geno.str() + "]");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -231,16 +267,15 @@ void help_filter(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Print the delly2vcf help.
 void help_delly2vcf(const char* executable) {
-    diagnostic_stream() << "Usage: " << executable << " delly2vcf -r FILE -v FILE [options]\n\n"
-                        << "convert a DELLY VCF file to a VCF file with REF and ALT sequences\n\n";
+    diagnostic_stream() << "Usage: " << executable << " delly2vcf -r FILE -v FILE [options]\n\n";
+    diagnostic_stream() << "add REF and ALT sequences to a DELLY VCF\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
-    help.line("-r, --reference", "FILE", "reference FASTA, plain or gzip");
-    help.line("-v, --vcf", "FILE", "VCF from DELLY");
-    help.line("-o, --out", "FILE", "output VCF, gzip if the name contains .gz [-v up to its first '.', plus .convert.vcf]");
+    help.line("-r, --reference", "FILE", "reference FASTA");
+    help.line("-v, --vcf", "FILE", "DELLY VCF");
+    help.line("-o, --out", "FILE", "output VCF [<-v prefix>.convert.vcf]");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -248,24 +283,23 @@ void help_delly2vcf(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Print the win help.
 void help_win(const char* executable) {
     const WinOptions defaults;
 
-    diagnostic_stream() << "Usage: " << executable << " win -v FILE -l FILE [options]\n\n"
-                        << "count variants in sliding windows along each chromosome\n\n";
+    diagnostic_stream() << "Usage: " << executable << " win -v FILE -l FILE [options]\n\n";
+    diagnostic_stream() << "count variants in sliding windows\n\n";
 
     HelpPrinter help;
     help.section("Input/output");
     help.line("-v, --vcf", "FILE", "multi-sample VCF");
-    help.line("-l, --length", "FILE", "chromosome lengths, one 'chromosome length' pair per line");
-    help.line("-g, --group", "FILE", "sample groups, one 'sample group' pair per line [all samples in group 0]");
-    help.line("-o, --out", "FILE", "output table, gzip if the name contains .gz [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
+    help.line("-l, --length", "FILE", "chromosome lengths: 'chromosome length' per line");
+    help.line("-g, --group", "FILE", "sample groups: 'sample group' per line [one group]");
+    help.line("-o, --out", "FILE", "output table [" + (defaults.output_file.empty() ? string("stdout") : defaults.output_file) + "]");
     help.blank();
     help.section("Windows");
-    help.line("-w, --windowSize", "INT", "window size in bp [" + to_string(defaults.window_size) + "]");
-    help.line("-s, --stepSize", "INT", "step between window starts in bp [" + to_string(defaults.step_size) + "]");
-    help.line("-m, --mode", "STR", "value per window: number (non-reference genotypes of all samples) or length (their bases) [" + defaults.mode + "]");
+    help.line("-w, --windowSize", "INT", "window size [" + to_string(defaults.window_size) + "]");
+    help.line("-s, --stepSize", "INT", "step size [" + to_string(defaults.step_size) + "]");
+    help.line("-m, --mode", "STR", "number or length (REF bp) of non-reference genotypes [" + defaults.mode + "]");
     help.blank();
     help.section("General options");
     add_threads_help(help);
@@ -273,7 +307,6 @@ void help_win(const char* executable) {
     help.print(diagnostic_stream());
 }
 
-// Parse the convert options; -r and -v are required.
 ParseResult parse_convert(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Convert;
@@ -352,57 +385,34 @@ ParseResult parse_convert(int argc, char** argv) {
     return result;
 }
 
-// Parse the merge options; -v, -n and a valid -m are required.
 ParseResult parse_merge(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Merge;
     MergeOptions& options = result.config.merge;
 
-    static const struct option long_options[] = {
+    static const vector<struct option> long_options = with_match_options({
         {"vcf", required_argument, 0, 'v'},
-        {"Paragraph", required_argument, 0, '1'},
-        {"GraphTyper2", required_argument, 0, '2'},
-        {"BayesTyper", required_argument, 0, '3'},
-        {"VG-MAP", required_argument, 0, '4'},
-        {"VG-Giraffe", required_argument, 0, '5'},
-        {"GraphAligner", required_argument, 0, '6'},
-        {"PanGenie", required_argument, 0, '7'},
+        {"input", required_argument, 0, 'i'},
         {"name", required_argument, 0, 'n'},
-
         {"mode", required_argument, 0, 'm'},
         {"out", required_argument, 0, 'o'},
         {"threads", required_argument, 0, 't'},
-        {"help", no_argument, 0, 'h'},
-        {0, 0, 0, 0}
-    };
+        {"help", no_argument, 0, 'h'}
+    });
 
+    vector<string> inputVec;
     int c;
-    while ((c = getopt_long(argc, argv, "v:1:2:3:4:5:6:7:n:m:o:t:h", long_options, nullptr)) != -1) {
+    while ((c = getopt_long(argc, argv, "v:i:n:m:o:t:hH", long_options.data(), nullptr)) != -1) {
         try {
             switch (c) {
             case 'v':
                 options.vcf_file = optarg;
                 break;
-            case '1':
-                options.paragraph_file = optarg;
-                break;
-            case '2':
-                options.graphtyper2_file = optarg;
-                break;
-            case '3':
-                options.bayestyper_file = optarg;
-                break;
-            case '4':
-                options.vg_map_file = optarg;
-                break;
-            case '5':
-                options.vg_giraffe_file = optarg;
-                break;
-            case '6':
-                options.graphaligner_file = optarg;
-                break;
-            case '7':
-                options.pangenie_file = optarg;
+            case 'i':
+                inputVec.push_back(optarg);
+                while (optind < argc && argv[optind][0] != '-') {
+                    inputVec.push_back(argv[optind++]);
+                }
                 break;
             case 'n':
                 options.sample_name = optarg;
@@ -417,15 +427,18 @@ ParseResult parse_merge(int argc, char** argv) {
                 result.config.threads = parse_threads(optarg);
                 break;
             case 'h':
-                help_merge(argv[0]);
+            case 'H':
+                help_merge(argv[0], c == 'H');
                 return result;
             case '?':
                 help_merge(argv[0]);
                 result.status = 1;
                 return result;
+            default:
+                parse_match_option(c, optarg, options.match);
             }
         } catch (const std::logic_error&) {
-            error_stream() << "Parameter error: " << option_name(long_options, c) << ". Invalid value '" << optarg << "'.\n\n";
+            error_stream() << "Parameter error: " << option_name(long_options.data(), c) << ". Invalid value '" << optarg << "'.\n\n";
             help_merge(argv[0]);
             result.status = 1;
             return result;
@@ -438,11 +451,36 @@ ParseResult parse_merge(int argc, char** argv) {
         return result;
     }
 
+    if (optind + 1 < argc) {
+        error_stream() << "Parameter error: unexpected argument '" << argv[optind + 1] << "'.\n\n";
+        help_merge(argv[0]);
+        result.status = 1;
+        return result;
+    }
+
     if (options.vcf_file.empty()) {
         error_stream() << "Parameter error: -v is required.\n\n";
         help_merge(argv[0]);
         result.status = 1;
         return result;
+    }
+
+    // ------ NAME=FILE: NAME is the text before the first '=' when no '/' comes before it; it goes into FORMAT/SO ------
+    for (const string& input : inputVec) {
+        const size_t pos = input.find('=');
+        const bool named = pos != string::npos && input.find('/') > pos;
+        const string name = named ? input.substr(0, pos) : "";
+        const string file = named ? input.substr(pos + 1) : input;
+        const bool badName = named && (name.empty() || any_of(name.begin(), name.end(), [](unsigned char c) {
+            return isspace(c) || c == ':' || c == ',' || c == '#';
+        }));
+        if (file.empty() || badName) {
+            error_stream() << "Parameter error: -i. Invalid value '" << input << "'.\n\n";
+            help_merge(argv[0]);
+            result.status = 1;
+            return result;
+        }
+        options.inputs.emplace_back(name, file);
     }
 
     if (options.mode != "specific" && options.mode != "all") {
@@ -463,26 +501,23 @@ ParseResult parse_merge(int argc, char** argv) {
     return result;
 }
 
-// Parse the recall options; -t, -e, a valid -m and a valid -r are required.
 ParseResult parse_recall(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Recall;
     RecallOptions& options = result.config.recall;
 
-    static const struct option long_options[] = {
+    static const vector<struct option> long_options = with_match_options({
         {"vcf1", required_argument, 0, 't'},
         {"vcf2", required_argument, 0, 'e'},
         {"model", required_argument, 0, 'm'},
-
         {"score-field", required_argument, 0, 's'},
         {"roc", required_argument, 0, 'r'},
         {"threads", required_argument, 0, '1'},
-        {"help", no_argument, 0, 'h'},
-        {0, 0, 0, 0}
-    };
+        {"help", no_argument, 0, 'h'}
+    });
 
     int c;
-    while ((c = getopt_long(argc, argv, "t:e:m:s:r:h", long_options, nullptr)) != -1) {
+    while ((c = getopt_long(argc, argv, "t:e:m:s:r:hH", long_options.data(), nullptr)) != -1) {
         try {
             switch (c) {
             case 't':
@@ -504,15 +539,18 @@ ParseResult parse_recall(int argc, char** argv) {
                 result.config.threads = parse_threads(optarg);
                 break;
             case 'h':
-                help_recall(argv[0]);
+            case 'H':
+                help_recall(argv[0], c == 'H');
                 return result;
             case '?':
                 help_recall(argv[0]);
                 result.status = 1;
                 return result;
+            default:
+                parse_match_option(c, optarg, options.match);
             }
         } catch (const std::logic_error&) {
-            error_stream() << "Parameter error: " << option_name(long_options, c) << ". Invalid value '" << optarg << "'.\n\n";
+            error_stream() << "Parameter error: " << option_name(long_options.data(), c) << ". Invalid value '" << optarg << "'.\n\n";
             help_recall(argv[0]);
             result.status = 1;
             return result;
@@ -544,7 +582,6 @@ ParseResult parse_recall(int argc, char** argv) {
     return result;
 }
 
-// Parse the split options; -v and a valid -m are required.
 ParseResult parse_split(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Split;
@@ -575,7 +612,7 @@ ParseResult parse_split(int argc, char** argv) {
                 options.mode = optarg;
                 break;
             case 'l':
-                options.length = stoi(optarg);
+                options.length = parse_uint(optarg, 0, INT_MAX);
                 break;
             case 'V':
                 options.base_vcf_file = optarg;
@@ -623,7 +660,6 @@ ParseResult parse_split(int argc, char** argv) {
     return result;
 }
 
-// Parse the breakpoint options; -v is required.
 ParseResult parse_breakpoint(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Breakpoint;
@@ -683,7 +719,6 @@ ParseResult parse_breakpoint(int argc, char** argv) {
     return result;
 }
 
-// Parse the count options; -v is required.
 ParseResult parse_count(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Count;
@@ -734,7 +769,6 @@ ParseResult parse_count(int argc, char** argv) {
     return result;
 }
 
-// Parse the filter options; -v is required.
 ParseResult parse_filter(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Filter;
@@ -799,7 +833,6 @@ ParseResult parse_filter(int argc, char** argv) {
     return result;
 }
 
-// Parse the delly2vcf options; -r and -v are required.
 ParseResult parse_delly2vcf(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Delly2vcf;
@@ -865,7 +898,6 @@ ParseResult parse_delly2vcf(int argc, char** argv) {
     return result;
 }
 
-// Parse the win options; -v and -l are required.
 ParseResult parse_win(int argc, char** argv) {
     ParseResult result;
     result.config.command = Command::Win;
@@ -902,10 +934,10 @@ ParseResult parse_win(int argc, char** argv) {
                 options.output_file = optarg;
                 break;
             case 'w':
-                options.window_size = stoi(optarg);
+                options.window_size = parse_uint(optarg, 1, UINT32_MAX);
                 break;
             case 's':
-                options.step_size = stoi(optarg);
+                options.step_size = parse_uint(optarg, 1, UINT32_MAX);
                 break;
             case 'm':
                 options.mode = optarg;
@@ -948,7 +980,6 @@ ParseResult parse_win(int argc, char** argv) {
 
 }
 
-// Parse the subcommand and its options; print help or the error on -h, bad options and parameter errors.
 ParseResult parse_command(int argc, char** argv) {
     const string command = argv[1];
     if (command == "convert") return parse_convert(argc, argv);

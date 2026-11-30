@@ -1,34 +1,49 @@
 #pragma once
 
-#include <fstream>
-#include <string>
-#include <string.h>
-#include <iostream>
-#include <vector>
+#include <array>
+#include <cstdint>
 #include <map>
+#include <string>
 #include <tuple>
-#include <unordered_map>
-#include <algorithm>
-#include <iomanip>
-#include <cstdlib>
-#include <regex>
-#include <sstream>
+#include <vector>
 
+#include "allele_match.hpp"
 #include "vcf_open.hpp"
-#include "save.hpp"
-#include "strip_split_join.hpp"
-#include "sort_find.hpp"
 
 using namespace std;
 
-// Index of the truth VCF.
-struct vcfStructure
+// Match status of a truth or call record.
+enum MatchStatus : uint8_t { UNMATCHED, MATCHED, GENOTYPE_CORRECT };
+
+// A truth or call record kept for matching.
+struct RecallRecord
 {
-    map<string,vector<uint32_t> > refStartVecMap;  // map<chromosome, vector<start> >
+    uint32_t pos;  // POS
+    int64_t svLength;  // length change of the largest called allele (length bins)
+    float score;  // ROC score (calls)
+    vector<int> gtVec;  // genotype of the evaluated (last) sample
+    string line;  // columns 1-9 and the evaluated sample column
+};
 
-    map<string, map<uint32_t, tuple<uint32_t, vector<uint32_t>, string, int32_t, vector<int> > > > chrStartLenInfoGtTupMap;  // map<chromosome, map<start, tuple<refLen, qryLenVec, vcfInfo, svLen, gtVec> > >
+// The truth and call records of one chromosome, each in input order.
+struct RecallChromosome
+{
+    string name;
+    vector<RecallRecord> truths;
+    vector<RecallRecord> calls;
+};
 
-    vector<int64_t> allLengthList;
+// What chromosomes add to the reports, vcf_evulate.out and the ROC tables: one chromosome, or the total (without report text).
+struct RecallResult
+{
+    array<string, 5> reportTexts;  // recall.true, genotype.true, genotype.err, miscall, failcall
+    vector<int64_t> allLengths;  // every truth record
+    vector<int64_t> recallLengths;  // truth records with a matched allele
+    vector<int64_t> genotypeLengths;  // genotype-correct truth records
+    vector<int64_t> misCallLengths;  // call records without a matched allele
+    map<float, vector<int64_t> > rocCallMap;  // map<score, vector<length> > of all calls
+    map<float, vector<int64_t> > rocRecallMap;  // map<score, vector<length> > of the calls counted as true (-r)
+    map<float, vector<int64_t> > rocTruthMap;  // map<score of its calls (-r recall: best, genotype: lowest), vector<length> > of the truth records counted as true (-r)
 };
 
 // True if a length lies in [d1, d2].
@@ -50,40 +65,30 @@ class VCFRecall
 private:
     string trueVCFFileName_;
     string evaluateFileName_;
+    string mode_;  // -m: recall, genotype or gramtools
     string rocKey_;
     string rocType_;
+    MatchOptions match_;
     uint32_t threads_;
-
-    vcfStructure trueVCFStrcuture_;
 
     int rocColNum_;
     vector<string> rocKeyVec_;
-    regex rocInfoReg_;  // <key>=(\d+) for an INFO ROC field
 
     vector<string> lengthVec_;
 
     static const int32_t bufferSize_ = 10 * 1024 * 1024;
-    map<float, vector<int32_t> > rocCallMap_;  // map<score, vector<length> > of all calls
-    map<float, vector<int32_t> > rocRecallMap_;  // map<score, vector<length> > of true calls
 
-public:
-    VCFRecall(
-        const string& trueVCFFileName,
-        const string& evaluateFileName,
-        const string& rocKey,
-        const string& rocType,
-        uint32_t threads
-    );
+    vector<RecallChromosome> chromosomes_;  // in first-seen order: truth, then call-only chromosomes
+    RecallResult total_;  // sum over the chromosomes
 
-    void build_true_index();
+    RecallResult evaluate_chromosome(
+        const RecallChromosome & chromosome
+    ) const;
 
-    void index_true_record(const VCFINFOSTRUCT & INFOSTRUCTTMP);
-
-    void convert_gramtools();
-
-    void evaluate_genotype();
-
-    void evaluate_recall();
+    tuple<vector<MatchStatus>, vector<MatchStatus>, vector<vector<uint32_t> > > match_calls(
+        const vector<RecallRecord> & truths,
+        const vector<RecallRecord> & calls
+    ) const;
 
     vector<int> get_gt(
         const vector<string> & informationsVec,
@@ -94,22 +99,28 @@ public:
         const VCFINFOSTRUCT& INFOSTRUCTTMP
     );
 
-    int32_t sv_length_select(
-        const uint32_t & refLen,
-        const vector<uint32_t> & qryLenVec,
-        const vector<int> & gtVec
-    ) const;
-
     vector<int64_t> count_num(
-        vector<int64_t> length_list
+        const vector<int64_t> & length_list
     );
 
-    int saveFailCall(
-        map<string, map<uint32_t, tuple<uint32_t, vector<uint32_t>, string, int32_t, vector<int> > > > & chrStartLenInfoGtTupMap,
-        const string & outFileName
+public:
+    VCFRecall(
+        const string& trueVCFFileName,
+        const string& evaluateFileName,
+        const string& mode,
+        const string& rocKey,
+        const string& rocType,
+        const MatchOptions& match,
+        uint32_t threads
     );
 
-    void roc_calculate(
-        const vector<int64_t> & allLengthList
-    );
+    void convert_gramtools();
+
+    void build_indexes();
+
+    void evaluate_calls();
+
+    void save_summary();
+
+    void write_roc_tables();
 };

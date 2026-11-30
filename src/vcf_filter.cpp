@@ -28,10 +28,6 @@ void VCFFilter::filter_vcf()
     while (VCFOPENCLASS.read(record)) {
         const VCFINFOSTRUCT& INFOSTRUCTTMP = record.info;
 
-        if (INFOSTRUCTTMP.line.empty()) {
-            continue;
-        }
-
         if (INFOSTRUCTTMP.line.find("#") != string::npos) {
             outTxt += INFOSTRUCTTMP.line + "\n";
             continue;

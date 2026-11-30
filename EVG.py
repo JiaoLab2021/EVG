@@ -3,6 +3,7 @@
 import argparse
 import errno
 import fcntl
+import gzip
 import logging
 import os
 import re
@@ -10,12 +11,23 @@ import resource
 import shutil
 import sys
 import time
+import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "src"))
-from evg_pipeline import bayestyper, bwa, graphaligner, graphtyper2, merge, pangenie, paragraph, prepare, vg
+from evg_pipeline import bayestyper, bwa, graphaligner, graphtyper2, merge, pangenie, paragraph, prepare, varigraph, vg
 from evg_pipeline.common import CODE_DIR, ENV, get_version, parse_version, run_jobs
 
-SOFTWARE = ("VG-MAP", "VG-Giraffe", "GraphAligner", "Paragraph", "BayesTyper", "GraphTyper2", "PanGenie")
+# Genotyping software and the commands each one runs.
+SOFTWARE = {
+    "VG-MAP": ("vg",),
+    "VG-Giraffe": ("vg",),
+    "GraphAligner": ("GraphAligner", "vg"),
+    "Paragraph": ("multigrmpy.py",),
+    "BayesTyper": ("kmc", "bayesTyperTools", "bayesTyper"),
+    "GraphTyper2": ("graphtyper",),
+    "PanGenie": ("PanGenie-index", "PanGenie"),
+    "varigraph": ("varigraph",),
+}
 
 logger = logging.getLogger("EVG")
 
@@ -67,14 +79,14 @@ def parse_args(metadata):
                     f"Date: {metadata['build_date']}\n"
                     f"Author: {metadata['author']}\n"
                     f"Contact: {metadata['email']}",
-        formatter_class=argparse.RawTextHelpFormatter)
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=metadata["version"])
     input_option = parser.add_argument_group(title="required input")
-    input_option.add_argument("-r", dest="reference", metavar="FILE", help="input FASTA reference", type=str, required=True)
-    input_option.add_argument("-v", dest="vcf", metavar="FILE", help="population VCF (plain or .gz)", type=str, required=True)
-    input_option.add_argument("-s", dest="samples", metavar="FILE", help="samples file; each line: NAME READ1 [READ2]", type=str, required=True)
+    input_option.add_argument("-r", dest="reference", metavar="FILE", help="reference FASTA", type=str, required=True)
+    input_option.add_argument("-v", dest="vcf", metavar="FILE", help="population VCF", type=str, required=True)
+    input_option.add_argument("-s", dest="samples", metavar="FILE", help="samples: NAME READ1 [READ2] per line", type=str, required=True)
     depth_option = parser.add_argument_group(title="depth")
-    depth_option.add_argument("--depth", dest="depth", metavar="FLOAT", help="read depth for genotyping [%(default)s]", type=float, default=15)
+    depth_option.add_argument("--depth", dest="depth", metavar="FLOAT", help="downsample reads to this depth [%(default)s]", type=float, default=15)
     algorithm_option = parser.add_argument_group(title="algorithm")
     algorithm_option.add_argument("--software", dest="software", metavar="STR", help=f"genotyping software: {', '.join(SOFTWARE)} [auto]", type=str, nargs="+", choices=SOFTWARE, default=None)
     algorithm_option.add_argument("--mode", dest="mode", metavar="STR", help="software mode: precise, fast [%(default)s]", type=str, choices=("precise", "fast"), default="precise")
@@ -84,7 +96,7 @@ def parse_args(metadata):
     parallel_option.add_argument("--number", dest="number", metavar="INT", help="samples per BayesTyper/Paragraph batch [%(default)s]", type=int, default=5)
     resume_option = parser.add_argument_group(title="resume").add_mutually_exclusive_group()
     resume_option.add_argument("--force", action="store_true", help="clear existing output directories")
-    resume_option.add_argument("--resume", action="store_true", help="continue a stopped run; skip commands that finished with the same options and unchanged files")
+    resume_option.add_argument("--resume", action="store_true", help="continue a stopped run (finished steps are skipped)")
     args = parser.parse_args()
     args.reference = os.path.abspath(args.reference)
     args.vcf = os.path.abspath(args.vcf)
@@ -111,18 +123,29 @@ def print_config(args):
 
 
 def check_inputs(args):
-    """Raise if --threads is out of range or an input file or an external tool is missing."""
-    if not 1 <= args.threads <= 256:
-        raise ValueError(f"--threads {args.threads}: must be 1 to 256.")
+    """Raise if --threads or --jobs is out of range, or an input file, a basic tool or a --software command is missing."""
+    if not 1 <= args.threads <= 2**31 - 1:
+        raise ValueError(f"--threads {args.threads}: must be 1 to {2**31 - 1}.")
+    if args.jobs < 1:
+        raise ValueError(f"--jobs {args.jobs}: must be at least 1.")
     for path in (args.reference, args.vcf, args.samples):
         if not os.path.exists(path):
             raise RuntimeError(f"'{path}' No such file or directory.")
     for tool in ("graphvcf", "fastAQ"):
         if not os.access(os.path.join(CODE_DIR, tool), os.X_OK):
             raise RuntimeError(f"{os.path.join(CODE_DIR, tool)}: not found next to EVG.py.")
-    for tool in ("tabix", "bwa", "samtools", "vg", "GraphAligner", "paragraph", "bayesTyper", "graphtyper", "PanGenie"):
+    for tool in ("tabix", "bwa", "samtools"):
         if shutil.which(tool, path=ENV["PATH"]) is None:
             raise RuntimeError(f"{tool}: command not found in PATH.")
+    check_software(args.software or ())
+
+
+def check_software(software):
+    """Raise if a command of the given genotyping software is not in PATH."""
+    for name in software:
+        for command in SOFTWARE[name]:
+            if shutil.which(command, path=ENV["PATH"]) is None:
+                raise RuntimeError(f"{command} ({name}): command not found in PATH (run evg-install-tools).")
 
 
 def make_dir(path, args):
@@ -142,11 +165,13 @@ def make_dir(path, args):
 
 
 def read_samples(samples_file):
-    """Read the samples file into {name: (read1, read2)} in file order; relative read paths follow the launch directory."""
+    """Read the samples file (plain or gzip) into {name: (read1, read2)} in file order; relative read paths follow the launch directory."""
     try:
-        with open(samples_file, "r") as f:
+        with open(samples_file, "rb") as f:
+            compressed = f.read(2) == b"\x1f\x8b"
+        with (gzip.open if compressed else open)(samples_file, "rt") as f:
             lines = f.readlines()
-    except IOError as error:
+    except (OSError, EOFError, zlib.error) as error:
         raise ValueError(f"Cannot read the samples file: {error}")
     if not lines:
         raise ValueError(f"'{samples_file}': empty samples file.")
@@ -200,6 +225,7 @@ def select_software(args, reads, ref_base, convert_dir):
             software = ["Paragraph", "BayesTyper"]
             software.append("VG-Giraffe" if ref_base > 200 * 1024 * 1024 else "VG-MAP")
             software.append("GraphTyper2" if read_len_min > 130 and depth_min > 5 else "PanGenie")
+            software.append("varigraph")
     if "PanGenie" in software:
         pangenie_version = get_version("PanGenie", convert_dir)
         if not pangenie_version:
@@ -208,29 +234,30 @@ def select_software(args, reads, ref_base, convert_dir):
         elif parse_version(pangenie_version) < (3, 0, 0):
             software.remove("PanGenie")
             logger.warning(f"PanGenie version ({pangenie_version}) is below 3.0.0. It will be skipped. Please upgrade PanGenie if you wish to use it.")
+    check_software(software)
     logger.info(f"  - Software: {' '.join(software)}")
     return software
 
 
 def build_indexes(args, software, reference, inputs, convert_dir):
-    """Build the BWA index and the vg, GraphAligner and PanGenie indexes the software needs; return the index dirs."""
+    """Build the BWA index and the vg, GraphAligner, PanGenie and varigraph indexes the software needs; return the index dirs."""
     indexes = {
         "VG-MAP": os.path.join(convert_dir, "map"),
         "VG-Giraffe": os.path.join(convert_dir, "giraffe"),
         "GraphAligner": os.path.join(convert_dir, "GraphAligner"),
         "PanGenie": os.path.join(convert_dir, "PanGenie"),
+        "varigraph": os.path.join(convert_dir, "varigraph"),
     }
     tasks = [(bwa.build_bwa_index, reference, convert_dir)]
     for tool, workflow in (("VG-MAP", "map"), ("VG-Giraffe", "giraffe")):
         if tool in software:
             make_dir(indexes[tool], args)
             tasks.append((vg.build_vg_index, reference, inputs["vcf"], workflow, args.threads, indexes[tool]))
-    if "GraphAligner" in software:
-        make_dir(indexes["GraphAligner"], args)
-        tasks.append((graphaligner.build_graphaligner_index, reference, inputs["vcf"], args.threads, indexes["GraphAligner"]))
-    if "PanGenie" in software:
-        make_dir(indexes["PanGenie"], args)
-        tasks.append((pangenie.build_pangenie_index, reference, inputs["vcf"], args.threads, indexes["PanGenie"]))
+    for tool, build_index in (("GraphAligner", graphaligner.build_graphaligner_index), ("PanGenie", pangenie.build_pangenie_index),
+                              ("varigraph", varigraph.build_varigraph_index)):
+        if tool in software:
+            make_dir(indexes[tool], args)
+            tasks.append((build_index, reference, inputs["vcf"], args.threads, indexes[tool]))
     run_jobs(tasks, args.jobs)
     return indexes
 
@@ -271,10 +298,10 @@ def genotype_samples(args, software, reads, bams, reference, inputs, indexes, wo
                 tasks.append((graphaligner.genotype_graphaligner, sample_name, read["read1"], read["depth"],
                               args.threads, indexes[tool], tool_dir))
                 task_samples.append((tool, [sample_name]))
-        elif tool == "PanGenie":
+        elif tool in ("PanGenie", "varigraph"):
+            genotype = pangenie.genotype_pangenie if tool == "PanGenie" else varigraph.genotype_varigraph
             for sample_name, read in reads.items():
-                tasks.append((pangenie.genotype_pangenie, sample_name, read["read1"], read["read2"],
-                              args.threads, indexes[tool], tool_dir))
+                tasks.append((genotype, sample_name, read["read1"], read["read2"], args.threads, indexes[tool], tool_dir))
                 task_samples.append((tool, [sample_name]))
         elif tool == "GraphTyper2":
             tasks.append((graphtyper2.genotype_graphtyper2, reference, inputs["vcf"], graphtyper_list, list(bams.values()),

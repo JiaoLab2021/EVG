@@ -1,21 +1,17 @@
 #pragma once
 
-#include <fstream>
 #include <string>
 #include <iostream>
 #include <numeric>
-#include <cstring>
+#include <algorithm>
 #include <map>
-#include <cmath>
 
 #include "vcf_open.hpp"
 #include "save.hpp"
 #include "strip_split_join.hpp"
-#include "sort_find.hpp"
 
 using namespace std;
 
-// Count the variants of every sample in sliding windows, per group.
 class VCFWin
 {
 private:

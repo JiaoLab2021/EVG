@@ -13,7 +13,6 @@
 #include "strip_split_join.hpp"
 #include "vcf_open.hpp"
 #include "save.hpp"
-#include "sort_find.hpp"
 
 using namespace std;
 
@@ -44,7 +43,7 @@ private:
 
     string vcfFileName_;
     string baseVcfFileName_;
-    int length_;
+    uint32_t length_;
     bool filterBool_;
     string prefix_;
     uint32_t threads_;
@@ -53,7 +52,7 @@ public:
     VCFSplit(
         string vcfFileName,
         string baseVcfFileName,
-        int length,
+        uint32_t length,
         bool filterBool,
         string prefix,
         uint32_t threads

@@ -1,22 +1,36 @@
 #include "../include/vcf_recall.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <deque>
 #include <exception>
-#include <regex>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <limits>
+#include <memory>
+#include <set>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "../include/logger.hpp"
+#include "../include/save.hpp"
+#include "../include/strip_split_join.hpp"
+#include "../include/task_pool.hpp"
 #include "../include/vcf_sort.hpp"
 
 using namespace std;
 
-// Store the inputs, the thread count, the length bins and the ROC field (column 7 for INFO, 8 for FORMAT; INFO keys get their regex here).
+// Store the inputs, the mode, the thread count, the length bins and the ROC field (column 7 for INFO, 8 for FORMAT).
 VCFRecall::VCFRecall(
     const string& trueVCFFileName,
     const string& evaluateFileName,
+    const string& mode,
     const string& rocKey,
     const string& rocType,
+    const MatchOptions& match,
     uint32_t threads
-) : trueVCFFileName_(trueVCFFileName), evaluateFileName_(evaluateFileName), rocKey_(rocKey), rocType_(rocType), threads_(threads)
+) : trueVCFFileName_(trueVCFFileName), evaluateFileName_(evaluateFileName), mode_(mode), rocKey_(rocKey), rocType_(rocType), match_(match), threads_(threads)
 {
     lengthVec_.push_back("-999999/-10000");
     lengthVec_.push_back("-9999/-5000");
@@ -47,7 +61,8 @@ VCFRecall::VCFRecall(
     rocColNum_ = 0;
     if (!rocKey_.empty())
     {
-        rocKeyVec_ = split(rocKey_, ".");
+        const size_t dot = rocKey_.find('.');
+        rocKeyVec_ = dot == string::npos ? vector<string>{rocKey_} : vector<string>{rocKey_.substr(0, dot), rocKey_.substr(dot + 1)};
 
         if (rocKeyVec_[0] == "INFO")
         {
@@ -57,72 +72,82 @@ VCFRecall::VCFRecall(
         {
             rocColNum_ = 8;
         }
-
-        if (rocKeyVec_.size() >= 2 && rocColNum_ != 8) {
-            rocInfoReg_ = regex(rocKeyVec_[1] + "=(\\d+)");
-        }
     }
 }
 
-// Index the non-reference records of the truth VCF by chromosome and position, checking its order in the same pass.
-void VCFRecall::build_true_index()
+// Read the truth VCF, then the VCF to evaluate, checking their order; keep truth records and PASS calls with a changing ALT, per chromosome.
+void VCFRecall::build_indexes()
 {
     log_stream() << "Building index ...\n";
 
-    SortedIndexPass pass(trueVCFFileName_);
-    try {
-        VCFINFOSTRUCT INFOSTRUCTTMP;
-        VCFOPEN VCFOPENCLASS(trueVCFFileName_, threads_);
+    unordered_map<string, size_t> chromosomeIdxMap;  // map<chromosome, index in chromosomes_>
+    for (const bool isCall : {false, true}) {
+        const string& fileName = isCall ? evaluateFileName_ : trueVCFFileName_;
+        size_t filteredNum = 0;  // calls that are not PASS
+        size_t unchangedNum = 0;  // records without a changing ALT in the genotype
+        SortedIndexPass pass(fileName);
+        try {
+            VCFINFOSTRUCT INFOSTRUCTTMP;
+            VCFOPEN VCFOPENCLASS(fileName, threads_);
 
-        while (VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-            if (INFOSTRUCTTMP.line.empty() || INFOSTRUCTTMP.line.find("#") != string::npos) {
-                continue;
+            while (VCFOPENCLASS.read(INFOSTRUCTTMP)) {
+                if (INFOSTRUCTTMP.line.find("#") != string::npos) {
+                    continue;
+                }
+
+                pass.check_order(INFOSTRUCTTMP);
+                pass.index([&] {
+                    // ------ PASS (calls) and a called ALT that changes something (not *, not REF in any case) ------
+                    if (isCall && INFOSTRUCTTMP.FILTER != "PASS") {
+                        filteredNum++;
+                        return;
+                    }
+
+                    vector<int> gtVec = get_gt(
+                        INFOSTRUCTTMP.lineVec
+                    );
+                    const vector<Allele> alleleVec = make_alleles(INFOSTRUCTTMP.POS, INFOSTRUCTTMP.line);
+                    if (any_of(gtVec.begin(), gtVec.end(), [&](int gt) { return gt < 0 || static_cast<size_t>(gt) > alleleVec.size(); })) {
+                        throw runtime_error("number of genotyping and ALT sequences do not match -> " + INFOSTRUCTTMP.CHROM + " " + to_string(INFOSTRUCTTMP.POS));
+                    }
+                    if (none_of(gtVec.begin(), gtVec.end(), [&](int gt) { return gt > 0 && alleleVec[gt - 1].kind != 'N'; })) {
+                        unchangedNum++;
+                        return;
+                    }
+
+                    // ------ Length bin, ROC score and the kept columns ------
+                    RecallRecord record{
+                        INFOSTRUCTTMP.POS,
+                        largest_length_change(alleleVec, gtVec),
+                        isCall ? get_roc(INFOSTRUCTTMP) : 0.0f,
+                        std::move(gtVec),
+                        string()
+                    };
+                    const vector<string>& lineVec = INFOSTRUCTTMP.lineVec;
+                    if (lineVec.size() > 10) {
+                        record.line = join(vector<string>(lineVec.begin(), lineVec.begin() + 9), "\t") + "\t" + lineVec.back();
+                    } else {
+                        record.line = std::move(INFOSTRUCTTMP.line);
+                    }
+
+                    const auto [chromosomeIter, added] = chromosomeIdxMap.emplace(INFOSTRUCTTMP.CHROM, chromosomes_.size());
+                    if (added) {
+                        chromosomes_.push_back({INFOSTRUCTTMP.CHROM, {}, {}});
+                    }
+                    RecallChromosome& chromosome = chromosomes_[chromosomeIter->second];
+                    (isCall ? chromosome.calls : chromosome.truths).push_back(std::move(record));
+                });
             }
-
-            pass.check_order(INFOSTRUCTTMP);
-            pass.index([&] { index_true_record(INFOSTRUCTTMP); });
+        } catch (...) {
+            pass.fail<bool>(current_exception()).get();
         }
-    } catch (...) {
-        pass.fail<bool>(current_exception()).get();
+
+        pass.finish(true).get();
+        if (filteredNum > 0 || unchangedNum > 0) {
+            warning_stream() << "'" << fileName << "': skipped " << filteredNum << " records not PASS and " << unchangedNum
+                << " records whose genotype is all '0', '.', '*' or REF." << endl;
+        }
     }
-
-    pass.finish(true).get();
-}
-
-// Add one truth record (skipped with a warning when its genotype has no ALT allele) to the truth index.
-void VCFRecall::index_true_record(const VCFINFOSTRUCT & INFOSTRUCTTMP)
-{
-    vector<int> gtVec = get_gt(
-        INFOSTRUCTTMP.lineVec
-    );
-    if (gtVec.empty() || (all_of(gtVec.begin(), gtVec.end(), [](int c) { return c == 0; }))) {
-        warning_stream() << "The genotype of the variant is all '0' or all '.', skip this site -> "
-            << INFOSTRUCTTMP.CHROM << " "
-            << INFOSTRUCTTMP.POS << endl;
-        return;
-    }
-
-    uint32_t refLen;
-    vector<uint32_t> qryLenVec;
-    tie(refLen, qryLenVec) = get_hap_len(
-        INFOSTRUCTTMP.ID,
-        INFOSTRUCTTMP.REF,
-        INFOSTRUCTTMP.ALT,
-        gtVec,
-        "hap"
-    );
-
-    int32_t svLength = sv_length_select(
-        refLen,
-        qryLenVec,
-        gtVec
-    );
-
-    trueVCFStrcuture_.allLengthList.push_back(svLength);
-
-    trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM].push_back(INFOSTRUCTTMP.POS);
-
-    trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][INFOSTRUCTTMP.POS] = make_tuple(refLen, qryLenVec, INFOSTRUCTTMP.line, svLength, gtVec);
 }
 
 // Rewrite gramtools output with diploid genotypes from COV into convert.<name> and evaluate that file instead.
@@ -199,741 +224,226 @@ void VCFRecall::convert_gramtools()
     evaluateFileName_ = outFileName;
 }
 
-// Evaluate calls by exact position: write the true, wrong-genotype, miscall and failcall VCFs, vcf_evulate.out and the ROC tables.
-void VCFRecall::evaluate_genotype()
+// Evaluate the chromosomes as pool tasks (at most --threads at a time) and write their reports in chromosome order.
+void VCFRecall::evaluate_calls()
 {
     log_stream() << "Evaluating the genotype results ..." << endl;
 
-    check_vcf_sort(evaluateFileName_);
+    // ------ Report files, in the order of RecallResult::reportTexts (recall.true only with -m recall) ------
+    static const array<string, 5> reportNames = {
+        "recall.true.vcf.gz", "genotype.true.vcf.gz", "genotype.err.vcf.gz", "miscall.vcf.gz", "failcall.vcf.gz"
+    };
+    array<unique_ptr<SAVE>, 5> reportFiles;
+    for (size_t i = mode_ == "recall" ? 0 : 1; i < reportNames.size(); i++) {
+        reportFiles[i] = make_unique<SAVE>(reportNames[i], threads_);
+    }
 
-    // ------ Output files ------
-    stringstream truetxtStream;
-    truetxtStream.str().reserve(bufferSize_);
-    SAVE trueFile("genotype.true.vcf.gz", threads_);
+    deque<pair<size_t, future<RecallResult> > > tasks;  // chromosome tasks in chromosome order (each slot exists before its task)
+    size_t nextChromosome = 0;
+    try {
+        while (true) {
+            while (nextChromosome < chromosomes_.size() && tasks.size() < threads_) {
+                const size_t i = nextChromosome++;
+                tasks.emplace_back(i, future<RecallResult>());
+                tasks.back().second = start_task(threads_, [this, i] { return evaluate_chromosome(chromosomes_[i]); });
+            }
+            if (tasks.empty()) break;
 
-    stringstream genotypeMisTxtStream;
-    genotypeMisTxtStream.str().reserve(bufferSize_);
-    SAVE genotypeMisFile("genotype.err.vcf.gz", threads_);
+            // ------ Commit in chromosome order: reports, then lengths and ROC entries ------
+            const size_t i = tasks.front().first;
+            RecallResult result = tasks.front().second.get();
+            tasks.pop_front();
 
-    stringstream misCallTxtStream;
-    misCallTxtStream.str().reserve(bufferSize_);
-    SAVE misCallFile("miscall.vcf.gz", threads_);
-
-    stringstream failCallTxtStream;
-    failCallTxtStream.str().reserve(bufferSize_);
-    SAVE failCallFile("failcall.vcf.gz", threads_);
-
-    vector<int64_t> genotypeLenVec;
-    vector<int64_t> misgenotypeLenVec;
-    vector<int64_t> miscallLenVec;
-
-    // ------ Classify each PASS call: true genotype, wrong genotype or miscall ------
-    VCFINFOSTRUCT INFOSTRUCTTMP;
-    VCFOPEN VCFOPENCLASS(evaluateFileName_, threads_);
-
-    while(VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-        if (INFOSTRUCTTMP.line.find("#") != string::npos) {
-            continue;
-        }
-
-        if (INFOSTRUCTTMP.FILTER != "PASS") {
-            warning_stream() << "'" << INFOSTRUCTTMP.FILTER << "' != 'PASS', skip this site -> "
-                << INFOSTRUCTTMP.CHROM << " "
-                << INFOSTRUCTTMP.POS << endl;
-            continue;
-        }
-
-        vector<int> gtVec = get_gt(
-            INFOSTRUCTTMP.lineVec
-        );
-        if (gtVec.empty() || (all_of(gtVec.begin(), gtVec.end(), [](int c) { return c == 0; }))) {
-            warning_stream() << "The genotype of the variant is all '0' or all '.', skip this site -> "
-                << INFOSTRUCTTMP.CHROM << " "
-                << INFOSTRUCTTMP.POS << endl;
-            continue;
-        }
-
-        float rocNum = 0.0;
-        rocNum = get_roc(INFOSTRUCTTMP);
-
-        uint32_t refLen;
-        vector<uint32_t> qryLenVec;
-        tie(refLen, qryLenVec) = get_hap_len(
-            INFOSTRUCTTMP.ID,
-            INFOSTRUCTTMP.REF,
-            INFOSTRUCTTMP.ALT,
-            gtVec,
-            "hap"
-        );
-
-        int32_t svLength = sv_length_select(
-            refLen,
-            qryLenVec,
-            gtVec
-        );
-
-        rocCallMap_[rocNum].push_back(svLength);
-
-        // ------ Match the alleles of the truth record at the same position ------
-        auto iter1 = trueVCFStrcuture_.chrStartLenInfoGtTupMap.find(INFOSTRUCTTMP.CHROM);
-        if (iter1 == trueVCFStrcuture_.chrStartLenInfoGtTupMap.end()) {
-            warning_stream() << "" << INFOSTRUCTTMP.CHROM << " not in true set.\n";
-            miscallLenVec.push_back(svLength);
-            misCallTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n";
-            continue;
-        }
-
-        uint32_t genotypeTrueNum = 0;
-        uint32_t trueRefLen;
-        string trueVcfInfo;
-        int32_t trueSvLen;
-
-        auto iter2 = iter1->second.find(INFOSTRUCTTMP.POS);
-        if (iter2 != iter1->second.end()) {
-            trueRefLen = get<0>(iter2->second);
-            const vector<uint32_t>& trueQryLenVec = get<1>(iter2->second);
-            trueVcfInfo = get<2>(iter2->second);
-            trueSvLen = get<3>(iter2->second);
-            vector<int> trueGtVec = get<4>(iter2->second);
-
-            if (trueQryLenVec.size() == 0) {
-                throw runtime_error("trueQryLenVec.size() == 0 -> " + INFOSTRUCTTMP.CHROM + " " + to_string(INFOSTRUCTTMP.POS));
+            if (chromosomes_[i].truths.empty()) {
+                warning_stream() << "'" << chromosomes_[i].name << "' is not in the true set.\n";
+            }
+            for (size_t r = 0; r < reportFiles.size(); r++) {
+                if (reportFiles[r]) reportFiles[r]->save(result.reportTexts[r]);
             }
 
-            int64_t trueQryLenVecIdx = -1;
-            for (size_t i = 0; i < qryLenVec.size(); i++) {
-                uint32_t qryLen = qryLenVec[i];
-                int callGt = gtVec[i];
-
-                for (size_t j = 0; j < trueQryLenVec.size(); j++) {
-                    if (static_cast<int64_t>(j) == trueQryLenVecIdx) {
-                        continue;
-                    }
-
-                    uint32_t trueQryLen = trueQryLenVec[j];
-                    int trueGt = trueGtVec[j];
-
-                    if ((callGt != 0 && trueGt == 0) || (callGt == 0 && trueGt != 0)) {
-                        continue;;
-                    }
-
-                    if (refLen >= 50 && qryLen < 50) {
-                        if ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else if (refLen < 50 && qryLen >= 50) {
-                        if ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25)
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else if (refLen >= 50 && qryLen >= 50) {
-                        if (((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else if (refLen == 1 && qryLen == 1) {
-                        if (((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else if (refLen >= 3 && qryLen <= 2) {
-                        if ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25)
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else if (refLen <= 2 && qryLen >= 3) {
-                        if ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25)
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    } else {
-                        if ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25 &&
-                            (std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25)
-                        {
-                            genotypeTrueNum++;
-                            trueQryLenVecIdx = j;
-
-                            goto stop;
-                        }
-                    }
-                }
-                stop:;
+            total_.allLengths.insert(total_.allLengths.end(), result.allLengths.begin(), result.allLengths.end());
+            total_.recallLengths.insert(total_.recallLengths.end(), result.recallLengths.begin(), result.recallLengths.end());
+            total_.genotypeLengths.insert(total_.genotypeLengths.end(), result.genotypeLengths.begin(), result.genotypeLengths.end());
+            total_.misCallLengths.insert(total_.misCallLengths.end(), result.misCallLengths.begin(), result.misCallLengths.end());
+            for (const auto& [score, lengths] : result.rocCallMap) {
+                total_.rocCallMap[score].insert(total_.rocCallMap[score].end(), lengths.begin(), lengths.end());
+            }
+            for (const auto& [score, lengths] : result.rocRecallMap) {
+                total_.rocRecallMap[score].insert(total_.rocRecallMap[score].end(), lengths.begin(), lengths.end());
+            }
+            for (const auto& [score, lengths] : result.rocTruthMap) {
+                total_.rocTruthMap[score].insert(total_.rocTruthMap[score].end(), lengths.begin(), lengths.end());
             }
         }
-
-        // ------ Record the class and flush every 10 MB ------
-        if (genotypeTrueNum == 0) {
-            miscallLenVec.push_back(svLength);
-            misCallTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n";
-            continue;
-        } else {
-            if (genotypeTrueNum >= gtVec.size()) {
-                genotypeLenVec.push_back(trueSvLen);
-                truetxtStream << "recall_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n" +
-                            "true_length\t" + to_string(trueSvLen) + "\t" + trueVcfInfo + "\n";
-
-                rocRecallMap_[rocNum].push_back(svLength);
-            } else {
-                misgenotypeLenVec.push_back(trueSvLen);
-                genotypeMisTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n" +
-                                "true_length\t" + to_string(trueSvLen) + "\t" + trueVcfInfo + "\n";
-
-                if (rocType_ == "recall") {
-                    rocRecallMap_[rocNum].push_back(svLength);
-                }
-            }
-            trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].erase(INFOSTRUCTTMP.POS);
+    } catch (...) {
+        for (auto& task : tasks) {
+            if (task.second.valid()) task.second.wait();
         }
-
-        if (truetxtStream.tellp() >= bufferSize_ ||
-            genotypeMisTxtStream.tellp() >= bufferSize_ ||
-            misCallTxtStream.tellp() >= bufferSize_)
-        {
-            string truetxt = truetxtStream.str();
-            trueFile.save(truetxt);
-            truetxtStream.str(string());
-            truetxtStream.clear();
-
-            string genotypeMisTxt = genotypeMisTxtStream.str();
-            genotypeMisFile.save(genotypeMisTxt);
-            genotypeMisTxtStream.str(string());
-            genotypeMisTxtStream.clear();
-
-            string misCallTxt = misCallTxtStream.str();
-            misCallFile.save(misCallTxt);
-            misCallTxtStream.str(string());
-            misCallTxtStream.clear();
-        }
+        throw;
     }
 
-    if (truetxtStream.tellp() > 0 ||
-        genotypeMisTxtStream.tellp() > 0 ||
-        misCallTxtStream.tellp() > 0)
-    {
-        string truetxt = truetxtStream.str();
-        trueFile.save(truetxt);
-        truetxtStream.str(string());
-        truetxtStream.clear();
-
-        string genotypeMisTxt = genotypeMisTxtStream.str();
-        genotypeMisFile.save(genotypeMisTxt);
-        genotypeMisTxtStream.str(string());
-        genotypeMisTxtStream.clear();
-
-        string misCallTxt = misCallTxtStream.str();
-        misCallFile.save(misCallTxt);
-        misCallTxtStream.str(string());
-        misCallTxtStream.clear();
+    for (auto& file : reportFiles) {
+        delete file.release();  // close here, so a write error is thrown (a unique_ptr destructor cannot throw)
     }
-
-    // ------ Truth records never matched ------
-    for (auto it1 : trueVCFStrcuture_.chrStartLenInfoGtTupMap) {
-        for (auto it2 : it1.second) {
-            failCallTxtStream << get<2>(it2.second) + "\n";
-
-            if (failCallTxtStream.tellp() >= bufferSize_) {
-                string failCallTxt = failCallTxtStream.str();
-                failCallFile.save(failCallTxt);
-                failCallTxtStream.str(string());
-                failCallTxtStream.clear();
-            }
-        }
-    }
-    if (failCallTxtStream.tellp() > 0) {
-        string failCallTxt = failCallTxtStream.str();
-        failCallFile.save(failCallTxt);
-        failCallTxtStream.str(string());
-        failCallTxtStream.clear();
-    }
-
-    // ------ Summary in vcf_evulate.out (appended), then ROC tables ------
-    int64_t sv_genotype_recall = genotypeLenVec.size();
-    int64_t sv_misgenotype_recall = misgenotypeLenVec.size();
-    int64_t sv_mis_call = miscallLenVec.size();
-    int64_t sv_all = trueVCFStrcuture_.allLengthList.size();
-
-    ofstream outFile;
-    outFile.open("vcf_evulate.out", ios::app);
-
-    outFile << "snp+indel+sv:\n"
-            << "genotype_recall:" << sv_genotype_recall
-            << "\nmisgenotype_call:" << sv_misgenotype_recall
-            << "\nrecall:" << sv_genotype_recall + sv_misgenotype_recall
-            << "\nmis_call:" << sv_mis_call
-            << "\ncall:" << sv_genotype_recall + sv_misgenotype_recall + sv_mis_call
-            << "\nfail_call:" << sv_all - sv_genotype_recall - sv_misgenotype_recall
-            << "\nall:" << sv_all
-            << endl
-            << endl;
-
-    vector<int64_t> all_length_count = count_num(trueVCFStrcuture_.allLengthList);
-    vector<int64_t> mis_call_length_count = count_num(miscallLenVec);
-    vector<int64_t> genotype_length_count = count_num(genotypeLenVec);
-    vector<int64_t> misgenotype_length_count = count_num(misgenotypeLenVec);
-
-    outFile << "length/length: genotype_recall/misgenotype_call/recall/mis_call/call/fail_call/all\n";
-
-    for (size_t i = 0; i < lengthVec_.size(); i++) {
-        outFile << lengthVec_[i] << ": "
-                << genotype_length_count[i] << "/"
-                << misgenotype_length_count[i] << "/"
-                << genotype_length_count[i] + misgenotype_length_count[i] << "/"
-                << mis_call_length_count[i] << "/"
-                << genotype_length_count[i] + misgenotype_length_count[i] + mis_call_length_count[i] << "/"
-                << all_length_count[i] - genotype_length_count[i] - misgenotype_length_count[i] << "/"
-                << all_length_count[i] << endl;
-
-        if (10 <= i && i <= 14) {
-            sv_genotype_recall -= genotype_length_count[i];
-            sv_misgenotype_recall -= misgenotype_length_count[i];
-            sv_mis_call -= mis_call_length_count[i];
-            sv_all -= all_length_count[i];
-        }
-    }
-
-    outFile << "\nsv:\n"
-            << "genotype_recall:" << sv_genotype_recall
-            << "\nmisgenotype_call:" << sv_misgenotype_recall
-            << "\nrecall:" << sv_genotype_recall + sv_misgenotype_recall
-            << "\nmis_call:" << sv_mis_call
-            << "\ncall:" << sv_genotype_recall + sv_misgenotype_recall + sv_mis_call
-            << "\nfail_call:" << sv_all - sv_genotype_recall - sv_misgenotype_recall
-            << "\nall:" << sv_all
-            << endl
-            << endl;
-
-    outFile.close();
-
-    roc_calculate(trueVCFStrcuture_.allLengthList);
 }
 
-// Evaluate calls by nearby position and length tolerance: write the recall VCFs, vcf_evulate.out and the ROC tables.
-void VCFRecall::evaluate_recall()
-{
-    log_stream() << "Evaluating the genotype results ..." << endl;
+// Match the records of one chromosome and return its report text, lengths and ROC entries (a pool task: no I/O).
+RecallResult VCFRecall::evaluate_chromosome(
+    const RecallChromosome & chromosome
+) const {
+    RecallResult result;
+    auto& [recallText, genotypeTrueText, genotypeErrText, misCallText, failCallText] = result.reportTexts;
 
-    check_vcf_sort(evaluateFileName_);
+    const auto [truthStatusVec, callStatusVec, callTruthsVec] = match_calls(chromosome.truths, chromosome.calls);
+    const MatchStatus trueStatus = rocType_ == "recall" ? MATCHED : GENOTYPE_CORRECT;  // -r: what counts as true in the ROC tables
 
-    // ------ Output files ------
-    stringstream truetxtStream;
-    truetxtStream.str().reserve(bufferSize_);
-    SAVE trueFile("recall.true.vcf.gz", threads_);
+    // ------ Truth records: length bins, failcall, ROC entry at the score of their calls (-r recall: the highest, genotype: the lowest) ------
+    const bool lowestScore = trueStatus == GENOTYPE_CORRECT;
+    vector<float> truthScoreVec(chromosome.truths.size(), lowestScore ? numeric_limits<float>::infinity() : -numeric_limits<float>::infinity());
+    for (size_t c = 0; c < chromosome.calls.size(); c++) {
+        for (const uint32_t t : callTruthsVec[c]) {
+            const float score = chromosome.calls[c].score;
+            truthScoreVec[t] = lowestScore ? min(truthScoreVec[t], score) : max(truthScoreVec[t], score);
+        }
+    }
+    for (size_t t = 0; t < chromosome.truths.size(); t++) {
+        const RecallRecord& truth = chromosome.truths[t];
+        result.allLengths.push_back(truth.svLength);
+        if (truthStatusVec[t] == UNMATCHED) {
+            failCallText += truth.line + "\n";
+            continue;
+        }
+        result.recallLengths.push_back(truth.svLength);
+        if (truthStatusVec[t] == GENOTYPE_CORRECT) {
+            result.genotypeLengths.push_back(truth.svLength);
+        }
+        if (truthStatusVec[t] >= trueStatus) {
+            result.rocTruthMap[truthScoreVec[t]].push_back(truth.svLength);
+        }
+    }
 
-    stringstream trueGtTxtStream;
-    trueGtTxtStream.str().reserve(bufferSize_);
-    SAVE trueGtFile("genotype.true.vcf.gz", threads_);
+    // ------ Call records: ROC entry, then miscall or the call followed by each matched truth record ------
+    for (size_t c = 0; c < chromosome.calls.size(); c++) {
+        const RecallRecord& call = chromosome.calls[c];
+        const MatchStatus status = callStatusVec[c];
 
-    stringstream genotypeMisTxtStream;
-    genotypeMisTxtStream.str().reserve(bufferSize_);
-    SAVE genotypeMisFile("genotype.err.vcf.gz", threads_);
+        result.rocCallMap[call.score].push_back(call.svLength);
+        if (status >= trueStatus) {
+            result.rocRecallMap[call.score].push_back(call.svLength);
+        }
 
-    stringstream misCallTxtStream;
-    misCallTxtStream.str().reserve(bufferSize_);
-    SAVE misCallFile("miscall.vcf.gz", threads_);
-
-    vector<int64_t> genotypeLenVec;
-    vector<int64_t> callLenVec;
-    vector<int64_t> recallLenVec;
-
-    string preChr;
-
-    int leftIdxTmp = 0;
-    int rightIdxTmp = 0;
-
-    // ------ Classify each PASS call: recalled (true or wrong genotype) or miscall ------
-    VCFINFOSTRUCT INFOSTRUCTTMP;
-    VCFOPEN VCFOPENCLASS(evaluateFileName_, threads_);
-
-    while(VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-        if (INFOSTRUCTTMP.line.find("#") != string::npos) {
+        const string callText = to_string(call.svLength) + "\t" + call.line + "\n";
+        if (status == UNMATCHED) {
+            result.misCallLengths.push_back(call.svLength);
+            misCallText += "call_length\t" + callText;
             continue;
         }
 
-        if (INFOSTRUCTTMP.FILTER != "PASS") {
-            warning_stream() << "'" << INFOSTRUCTTMP.FILTER << "' != 'PASS', skip this site -> "
-                << INFOSTRUCTTMP.CHROM << " "
-                << INFOSTRUCTTMP.POS << endl;
-            continue;
+        string truthText;
+        for (const uint32_t t : callTruthsVec[c]) {
+            truthText += "true_length\t" + to_string(chromosome.truths[t].svLength) + "\t" + chromosome.truths[t].line + "\n";
         }
-
-        vector<int> gtVec = get_gt(
-            INFOSTRUCTTMP.lineVec
-        );
-        if (gtVec.empty() || (all_of(gtVec.begin(), gtVec.end(), [](int c) { return c == 0; }))) {
-            warning_stream() << "The genotype of the variant is all '0' or all '.', skip this site -> "
-                << INFOSTRUCTTMP.CHROM << " "
-                << INFOSTRUCTTMP.POS << endl;
-            continue;
+        if (mode_ == "recall") {
+            recallText += "recall_length\t" + callText + truthText;
         }
-
-        float rocNum = 0.0;
-        rocNum = get_roc(INFOSTRUCTTMP);
-
-        uint32_t refLen;
-        vector<uint32_t> qryLenVec;
-        tie(refLen, qryLenVec) = get_hap_len(
-            INFOSTRUCTTMP.ID,
-            INFOSTRUCTTMP.REF,
-            INFOSTRUCTTMP.ALT,
-            gtVec,
-            "hap"
-        );
-
-        int32_t svLength = sv_length_select(
-            refLen,
-            qryLenVec,
-            gtVec
-        );
-
-        rocCallMap_[rocNum].push_back(svLength);
-
-        if (trueVCFStrcuture_.chrStartLenInfoGtTupMap.find(INFOSTRUCTTMP.CHROM) == trueVCFStrcuture_.chrStartLenInfoGtTupMap.end()) {
-            warning_stream() << "'" << INFOSTRUCTTMP.CHROM << "' is not in the true set.\n";
-            callLenVec.push_back(svLength);
-            misCallTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n";
-            continue;
-        }
-
-        // ------ Truth records within 10 bp (both alleles < 50 bp) or 200 bp, matched by class and length ------
-        if (preChr != INFOSTRUCTTMP.CHROM) {
-            leftIdxTmp = 0;
-            rightIdxTmp = 0;
-        }
-
-        int64_t indexLeft = -1;
-        int64_t indexRight = -1;
-
-        uint32_t genotypeTrueNum = 0;
-
-        uint32_t trueRefStart;
-        uint32_t trueRefLen;
-        int32_t trueSvLen = 0;
-        string truevcfInfo;
-
-        int64_t trueQryLenVecIdx = -1;
-
-        for (size_t i = 0; i < qryLenVec.size(); i++) {
-            uint32_t qryLen = qryLenVec[i];
-            int callGt = gtVec[i];
-
-            if (indexLeft == -1 && indexRight == -1) {
-                if (refLen <= 49 && qryLen <= 49) {
-                    indexLeft = search_Binary_left(trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS-10, leftIdxTmp);
-                    leftIdxTmp = indexLeft;
-                    indexRight = search_Binary_right(trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS+10, rightIdxTmp);
-                    rightIdxTmp = indexRight;
-                } else {
-                    indexLeft = search_Binary_left(trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS-200, leftIdxTmp);
-                    leftIdxTmp = indexLeft;
-                    indexRight = search_Binary_right(trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS+200, rightIdxTmp);
-                    rightIdxTmp = indexRight;
-                } if (indexLeft < 0 || indexRight >= static_cast<int64_t>(trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM].size())) {
-                    throw runtime_error("out of index, please check the data or code.");
-                }
-            }
-
-            for (int64_t j = indexLeft; j <= indexRight; j++) {
-                trueRefStart = trueVCFStrcuture_.refStartVecMap[INFOSTRUCTTMP.CHROM][j];
-
-                if (trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].find(trueRefStart) == trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].end()) {
-                    continue;
-                }
-
-                trueRefLen = get<0>(trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][trueRefStart]);
-                const vector<uint32_t>& trueQryLenVec = get<1>(trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][trueRefStart]);
-                truevcfInfo = get<2>(trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][trueRefStart]);
-                trueSvLen = get<3>(trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][trueRefStart]);
-                vector<int> trueGtVec = get<4>(trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM][trueRefStart]);
-
-                for (size_t k = 0; k < trueQryLenVec.size(); k++) {
-                    if (static_cast<int64_t>(k) == trueQryLenVecIdx) {
-                        continue;
-                    }
-
-                    uint32_t trueQryLen = trueQryLenVec[k];
-                    int trueGt = trueGtVec[k];
-
-                    if ((callGt != 0 && trueGt == 0) || (callGt == 0 && trueGt != 0)) {
-                        continue;;
-                    }
-
-                    if (refLen >= 50 && qryLen < 50) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=200) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=200) &&
-                            ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    } else if (refLen < 50 && qryLen >= 50) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=200) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=200) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    } else if (refLen >= 50 && qryLen >= 50) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=200) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=200) &&
-                            ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    } else if (refLen == 1 && qryLen == 1) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=1) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=1) &&
-                            ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    } else if (refLen >= 3 && qryLen <= 2) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=10) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=10) &&
-                            ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    }  else if (refLen <= 2 && qryLen >= 3) {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=10) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=10) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    } else {
-                        if ((abs(static_cast<int32_t>(INFOSTRUCTTMP.POS) - static_cast<int32_t>(trueRefStart))<=1) &&
-                            (abs((static_cast<int32_t>(INFOSTRUCTTMP.POS) + static_cast<int32_t>(refLen))-(static_cast<int32_t>(trueRefStart) + static_cast<int32_t>(trueRefLen)))<=1) &&
-                            ((std::abs(static_cast<int32_t>(refLen) - static_cast<int32_t>(trueRefLen)) / static_cast<float>(trueRefLen)) <= 0.25) &&
-                            ((std::abs(static_cast<int32_t>(qryLen) - static_cast<int32_t>(trueQryLen)) / static_cast<float>(trueQryLen)) <= 0.25))
-                        {
-                            genotypeTrueNum++;
-
-                            indexLeft = j;
-                            indexRight = j;
-
-                            trueQryLenVecIdx = k;
-
-                            goto stop;
-                        }
-                    }
-                }
-            }
-            stop:;
-        }
-
-        // ------ Record the class and flush every 10 MB ------
-        if (genotypeTrueNum > 0) {
-            callLenVec.push_back(trueSvLen);
-
-            truetxtStream << "recall_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n" +
-                        "true_length\t" + to_string(trueSvLen) + "\t" + truevcfInfo + "\n";
-            recallLenVec.push_back(trueSvLen);
-
-            if (genotypeTrueNum >= gtVec.size()) {
-                genotypeLenVec.push_back(trueSvLen);
-                trueGtTxtStream << "recall_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n" +
-                            "true_length\t" + to_string(trueSvLen) + "\t" + truevcfInfo + "\n";
-                rocRecallMap_[rocNum].push_back(svLength);
-            } else {
-                genotypeMisTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n" +
-                                "true_length\t" + to_string(trueSvLen) + "\t" + truevcfInfo + "\n";
-
-                if (rocType_ == "recall")
-                {
-                    rocRecallMap_[rocNum].push_back(svLength);
-                }
-            }
-
-            if (trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].find(INFOSTRUCTTMP.POS) != trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].end()) {
-                trueVCFStrcuture_.chrStartLenInfoGtTupMap[INFOSTRUCTTMP.CHROM].erase(INFOSTRUCTTMP.POS);
-            }
+        if (status == GENOTYPE_CORRECT) {
+            genotypeTrueText += "recall_length\t" + callText + truthText;
         } else {
-            callLenVec.push_back(svLength);
-            misCallTxtStream << "call_length\t" + to_string(svLength) + "\t" + INFOSTRUCTTMP.line + "\n";
-        }
-
-        if (truetxtStream.tellp() >= bufferSize_ ||
-            trueGtTxtStream.tellp() >= bufferSize_ ||
-            genotypeMisTxtStream.tellp() >= bufferSize_ ||
-            misCallTxtStream.tellp() >= bufferSize_)
-        {
-            string truetxt = truetxtStream.str();
-            trueFile.save(truetxt);
-            truetxtStream.str(string());
-            truetxtStream.clear();
-
-            string trueGtTxt = trueGtTxtStream.str();
-            trueGtFile.save(trueGtTxt);
-            trueGtTxtStream.str(string());
-            trueGtTxtStream.clear();
-
-            string genotypeMisTxt = genotypeMisTxtStream.str();
-            genotypeMisFile.save(genotypeMisTxt);
-            genotypeMisTxtStream.str(string());
-            genotypeMisTxtStream.clear();
-
-            string misCallTxt = misCallTxtStream.str();
-            misCallFile.save(misCallTxt);
-            misCallTxtStream.str(string());
-            misCallTxtStream.clear();
+            genotypeErrText += "call_length\t" + callText + truthText;
         }
     }
 
-    if (truetxtStream.tellp() > 0 ||
-        trueGtTxtStream.tellp() > 0 ||
-        genotypeMisTxtStream.tellp() > 0 ||
-        misCallTxtStream.tellp() > 0)
-    {
-        string truetxt = truetxtStream.str();
-        trueFile.save(truetxt);
-        truetxtStream.str(string());
-        truetxtStream.clear();
+    return result;
+}
 
-        string trueGtTxt = trueGtTxtStream.str();
-        trueGtFile.save(trueGtTxt);
-        trueGtTxtStream.str(string());
-        trueGtTxtStream.clear();
+// Match the called alleles of one chromosome one to one, best pairs first; return each truth and call record's status and each call's truth records.
+tuple<vector<MatchStatus>, vector<MatchStatus>, vector<vector<uint32_t> > > VCFRecall::match_calls(
+    const vector<RecallRecord> & truths,
+    const vector<RecallRecord> & calls
+) const {
+    // ------ Called alleles: distinct ALTs of the genotype that change something, with their copy numbers ------
+    vector<uint32_t> truthLeftVec(truths.size(), 0);  // alleles of each record not yet matched with the same copy number
+    vector<uint32_t> callLeftVec(calls.size(), 0);
+    auto collect_alleles = [](const vector<RecallRecord>& records, vector<uint32_t>& leftVec) {
+        vector<tuple<uint32_t, uint32_t, Allele> > alleleVec;  // (record, copies, allele) by record, then ALT index
+        for (uint32_t r = 0; r < records.size(); r++) {
+            vector<Allele> recordAlleleVec = make_alleles(records[r].pos, records[r].line);
+            const vector<int>& gtVec = records[r].gtVec;
+            for (const int gt : set<int>(gtVec.begin(), gtVec.end())) {
+                if (gt == 0 || recordAlleleVec[gt - 1].kind == 'N') continue;
+                alleleVec.emplace_back(r, count(gtVec.begin(), gtVec.end(), gt), std::move(recordAlleleVec[gt - 1]));
+                leftVec[r]++;
+            }
+        }
+        return alleleVec;
+    };
+    const auto truthAlleleVec = collect_alleles(truths, truthLeftVec);
+    const auto callAlleleVec = collect_alleles(calls, callLeftVec);
 
-        string genotypeMisTxt = genotypeMisTxtStream.str();
-        genotypeMisFile.save(genotypeMisTxt);
-        genotypeMisTxtStream.str(string());
-        genotypeMisTxtStream.clear();
-
-        string misCallTxt = misCallTxtStream.str();
-        misCallFile.save(misCallTxt);
-        misCallTxtStream.str(string());
-        misCallTxtStream.clear();
+    // ------ Candidate pairs: truth alleles whose change starts near the call allele's (genotype and gramtools: records at its POS only) ------
+    vector<pair<uint32_t, uint32_t> > truthKeyVec;  // (change start, truth allele), sorted
+    for (uint32_t t = 0; t < truthAlleleVec.size(); t++) {
+        truthKeyVec.emplace_back(get<2>(truthAlleleVec[t]).start, t);
     }
+    sort(truthKeyVec.begin(), truthKeyVec.end());
 
-    // ------ Truth records never matched ------
-    saveFailCall(
-        trueVCFStrcuture_.chrStartLenInfoGtTupMap,
-        "failcall.vcf.gz"
-    );
-
-    // ------ Summary in vcf_evulate.out (appended), then ROC tables ------
-    int64_t all_num = trueVCFStrcuture_.allLengthList.size();
-    int64_t call_num = callLenVec.size();
-    int64_t recall_num = recallLenVec.size();
-
-    int64_t genotype_recall_number = genotypeLenVec.size();
-
-    ofstream outFile;
-    outFile.open("vcf_evulate.out", ios::app);
-
-    outFile << "snp+indel+sv:\n"
-            << "genotype_recall:" << genotype_recall_number
-            << "\nmisgenotype_call:" << recall_num - genotype_recall_number
-            << "\nrecall:" << recall_num
-            << "\nmis_call:" << call_num - recall_num
-            << "\ncall:" << call_num
-            << "\nfail_call:" << all_num - recall_num
-            << "\nall:" << all_num
-            << endl
-            << endl;
-
-    vector<int64_t> allNumVec = count_num(trueVCFStrcuture_.allLengthList);
-    vector<int64_t> callNumVec = count_num(callLenVec);
-    vector<int64_t> recallNumVec = count_num(recallLenVec);
-    vector<int64_t> genotypeRecallNumVec = count_num(genotypeLenVec);
-
-    outFile << "length/length: genotype_recall/misgenotype_call/recall/mis_call/call/fail_call/all\n";
-
-    for (size_t i = 0; i < lengthVec_.size(); i++) {
-        outFile << lengthVec_[i] << ": "
-                << genotypeRecallNumVec[i] << "/"
-                << recallNumVec[i] - genotypeRecallNumVec[i] << "/"
-                << recallNumVec[i] << "/"
-                << callNumVec[i] - recallNumVec[i] << "/"
-                << callNumVec[i] << "/"
-                << allNumVec[i] - recallNumVec[i] << "/"
-                << allNumVec[i] << endl;
-
-        if (10 <= i && i <= 14) {
-            all_num -= allNumVec[i];
-            call_num -= callNumVec[i];
-            recall_num -= recallNumVec[i];
-            genotype_recall_number -= genotypeRecallNumVec[i];
+    vector<tuple<double, uint32_t, uint32_t, uint32_t, uint32_t> > pairVec;  // (-score, start distance, end distance, truth allele, call allele)
+    for (uint32_t c = 0; c < callAlleleVec.size(); c++) {
+        const auto& [callRecord, callCopies, callAllele] = callAlleleVec[c];
+        const uint64_t window = callAllele.window(match_);
+        auto keyIter = lower_bound(truthKeyVec.begin(), truthKeyVec.end(), make_pair(static_cast<uint32_t>(callAllele.start > window ? callAllele.start - window : 0), 0u));
+        for (; keyIter != truthKeyVec.end() && keyIter->first <= callAllele.start + window; ++keyIter) {
+            const auto& [truthRecord, truthCopies, truthAllele] = truthAlleleVec[keyIter->second];
+            if (mode_ != "recall" && truths[truthRecord].pos != calls[callRecord].pos) continue;
+            const double score = match_alleles(truthAllele, callAllele, match_);
+            if (score > 0) {
+                pairVec.emplace_back(-score, max(truthAllele.start, callAllele.start) - min(truthAllele.start, callAllele.start),
+                    max(truthAllele.end, callAllele.end) - min(truthAllele.end, callAllele.end), keyIter->second, c);
+            }
         }
     }
+    sort(pairVec.begin(), pairVec.end());  // best score, then nearest start and end, then truth and call order
 
-    outFile << "\nsv:\n"
-            << "genotype_recall:" << genotype_recall_number
-            << "\nmisgenotype_call:" << recall_num - genotype_recall_number
-            << "\nrecall:" << recall_num
-            << "\nmis_call:" << call_num - recall_num
-            << "\ncall:" << call_num
-            << "\nfail_call:" << all_num - recall_num
-            << "\nall:" << all_num
-            << endl
-            << endl;
+    // ------ Greedy: take a pair when both alleles are still free ------
+    vector<MatchStatus> truthStatusVec(truths.size(), UNMATCHED);
+    vector<MatchStatus> callStatusVec(calls.size(), UNMATCHED);
+    vector<vector<uint32_t> > callTruthsVec(calls.size());
+    vector<vector<uint32_t> > truthCallsVec(truths.size());
+    vector<bool> truthUsedVec(truthAlleleVec.size(), false);
+    vector<bool> callUsedVec(callAlleleVec.size(), false);
+    for (const auto& [negScore, startDistance, endDistance, t, c] : pairVec) {
+        if (truthUsedVec[t] || callUsedVec[c]) continue;
+        truthUsedVec[t] = callUsedVec[c] = true;
 
-    outFile.close();
+        const auto& [truthRecord, truthCopies, truthAllele] = truthAlleleVec[t];
+        const auto& [callRecord, callCopies, callAllele] = callAlleleVec[c];
+        truthStatusVec[truthRecord] = max(truthStatusVec[truthRecord], MATCHED);
+        callStatusVec[callRecord] = max(callStatusVec[callRecord], MATCHED);
+        if (truthCopies == callCopies) {
+            truthLeftVec[truthRecord]--;
+            callLeftVec[callRecord]--;
+        }
+        callTruthsVec[callRecord].push_back(truthRecord);
+        truthCallsVec[truthRecord].push_back(callRecord);
+    }
 
-    roc_calculate(trueVCFStrcuture_.allLengthList);
+    // ------ Genotype correct: every allele of the record and of the records it matched paired with the same copy number ------
+    auto settle = [](vector<MatchStatus>& statusVec, const vector<uint32_t>& leftVec, const vector<vector<uint32_t> >& otherVec, const vector<uint32_t>& otherLeftVec) {
+        for (size_t r = 0; r < statusVec.size(); r++) {
+            if (statusVec[r] == MATCHED && leftVec[r] == 0
+                && all_of(otherVec[r].begin(), otherVec[r].end(), [&](uint32_t o) { return otherLeftVec[o] == 0; })) {
+                statusVec[r] = GENOTYPE_CORRECT;
+            }
+        }
+    };
+    settle(truthStatusVec, truthLeftVec, truthCallsVec, callLeftVec);
+    settle(callStatusVec, callLeftVec, callTruthsVec, truthLeftVec);
+    for (auto& truthIdxVec : callTruthsVec) {
+        sort(truthIdxVec.begin(), truthIdxVec.end());
+        truthIdxVec.erase(unique(truthIdxVec.begin(), truthIdxVec.end()), truthIdxVec.end());
+    }
+
+    return {truthStatusVec, callStatusVec, callTruthsVec};
 }
 
 // Return the genotype of one sample (0 = last column) as integers; '.' counts as 0, unparsable genotypes become {0, 0}.
@@ -975,20 +485,26 @@ vector<int> VCFRecall::get_gt(
             if (it == ".") {
                 it = "0";
             }
+            size_t used = 0;
+            int allele = 0;
             try {
-                gtVec.push_back(stoi(it));
-            } catch (const std::exception& e) {
-                warning_stream() << "stof(it) conversion failed. Replaced with {0,0} -> " << it << endl;
+                allele = stoi(it, &used);
+            } catch (const std::exception&) {
+                used = 0;
+            }
+            if (used == 0 || used != it.size()) {
+                warning_stream() << "unreadable genotype, replaced with {0,0} -> " << lineVec[0] << ":" << lineVec[1] << " " << it << endl;
                 gtVec = {0, 0};
                 return gtVec;
             }
+            gtVec.push_back(allele);
         }
     }
 
     return gtVec;
 }
 
-// Return the ROC score of a record from the -s field (0 without -s); throw if the field is missing.
+// Return the ROC score of a record from the -s field (0 without -s); throw if the field is missing or not a finite number.
 float VCFRecall::get_roc(
     const VCFINFOSTRUCT& INFOSTRUCTTMP
 )
@@ -997,51 +513,48 @@ float VCFRecall::get_roc(
         return 0.0;
     }
 
+    // ------ The value: the sample column at the FORMAT key, or the INFO entry "<key>=" ------
+    string value;
+    bool found = false;
     if (rocColNum_ == 8) {
-        vector<string> lastColVec = split(INFOSTRUCTTMP.lineVec.back(), ":");
-
-        vector<string> rocInfVec = split(INFOSTRUCTTMP.FORMAT, ":");
-        vector<string>::iterator rocItera = find(rocInfVec.begin(), rocInfVec.end(), rocKeyVec_[1]);
-
-        if (rocItera == rocInfVec.end()) {
-            throw runtime_error("" + rocKeyVec_[1] + " not in " + rocKeyVec_[0] + " column -> " + INFOSTRUCTTMP.line);
+        const vector<string> keyVec = split(INFOSTRUCTTMP.FORMAT, ":");
+        const vector<string> sampleVec = split(INFOSTRUCTTMP.lineVec.back(), ":");
+        const size_t rocIndex = find(keyVec.begin(), keyVec.end(), rocKeyVec_[1]) - keyVec.begin();
+        found = rocIndex < keyVec.size();
+        if (found && rocIndex >= sampleVec.size()) {
+            throw runtime_error(rocKeyVec_[1] + " not in the sample column -> " + INFOSTRUCTTMP.line);
         }
-
-        return stof(lastColVec[distance(rocInfVec.begin(), rocItera)]);
+        if (found) value = sampleVec[rocIndex];
     } else {
-        smatch patternResult;
-        if (!regex_search(INFOSTRUCTTMP.INFO, patternResult, rocInfoReg_)) {
-            throw runtime_error("" + rocKeyVec_[1] + " not in " + rocKeyVec_[0] + " column -> " + INFOSTRUCTTMP.line);
-        }
-
-        string rocNumString = patternResult[1];
-
-        return stof(rocNumString);
-    }
-}
-
-// Return the length difference between the last non-reference allele of gtVec and REF.
-int32_t VCFRecall::sv_length_select(
-    const uint32_t & refLen,
-    const vector<uint32_t> & qryLenVec,
-    const vector<int> & gtVec
-) const {
-    int32_t svLength = 0;
-
-    for (size_t i = 0; i < gtVec.size(); i++) {
-        if (gtVec[i] == 0) {
-            continue;
-        } else {
-            svLength = qryLenVec[i] - refLen;
+        const string prefix = rocKeyVec_[1] + "=";
+        for (const string& entry : split(INFOSTRUCTTMP.INFO, ";")) {
+            if (entry.compare(0, prefix.size(), prefix) == 0) {
+                value = entry.substr(prefix.size());
+                found = true;
+                break;
+            }
         }
     }
+    if (!found) {
+        throw runtime_error(rocKeyVec_[1] + " not in " + rocKeyVec_[0] + " column -> " + INFOSTRUCTTMP.line);
+    }
 
-    return svLength;
+    size_t used = 0;
+    float score = 0;
+    try {
+        score = stof(value, &used);
+    } catch (const std::exception&) {
+        used = 0;
+    }
+    if (used == 0 || used != value.size() || !isfinite(score)) {
+        throw runtime_error(rocKeyVec_[0] + "." + rocKeyVec_[1] + " is not a finite number -> " + INFOSTRUCTTMP.line);
+    }
+    return score;
 }
 
 // Count the lengths falling into each length bin.
 vector<int64_t> VCFRecall::count_num(
-    vector<int64_t> length_list
+    const vector<int64_t> & length_list
 ) {
     vector<int64_t> out_length;
     for (size_t i = 0; i < lengthVec_.size(); i++) {
@@ -1055,302 +568,114 @@ vector<int64_t> VCFRecall::count_num(
     return out_length;
 }
 
-// Write the truth records that no call matched.
-int VCFRecall::saveFailCall(
-    map<string, map<uint32_t, tuple<uint32_t, vector<uint32_t>, string, int32_t, vector<int> > > > & chrStartLenInfoGtTupMap,
-    const string & outFileName
-)
+// Write vcf_evulate.out (overwritten): truth counts (all, recall, genotype_recall) and call misses in total, per length bin and for SVs.
+void VCFRecall::save_summary()
 {
-    SAVE SAVEClass(outFileName, threads_);
+    ofstream outFile("vcf_evulate.out", ios::out);
 
-    stringstream outStream;
-    outStream.str().reserve(bufferSize_);
+    // Write one block of counts.
+    auto save_block = [&outFile](const string& title, int64_t genotype_recall, int64_t recall, int64_t mis_call, int64_t all) {
+        outFile << title << ":\n"
+                << "genotype_recall:" << genotype_recall
+                << "\nmisgenotype_call:" << recall - genotype_recall
+                << "\nrecall:" << recall
+                << "\nmis_call:" << mis_call
+                << "\ncall:" << recall + mis_call
+                << "\nfail_call:" << all - recall
+                << "\nall:" << all
+                << "\n\n";
+    };
 
-    for (const auto& [_, StartLenInfoGtTupMap] : chrStartLenInfoGtTupMap) {
-        for (const auto& [_, LenInfoGtTup] : StartLenInfoGtTupMap) {
-            outStream << get<2>(LenInfoGtTup) + "\n";
+    int64_t genotype_recall = total_.genotypeLengths.size();
+    int64_t recall = total_.recallLengths.size();
+    int64_t mis_call = total_.misCallLengths.size();
+    int64_t all = total_.allLengths.size();
+    save_block("snp+indel+sv", genotype_recall, recall, mis_call, all);
 
-            if (outStream.tellp() >= bufferSize_) {
-                string outTxt = outStream.str();
-                SAVEClass.save(outTxt);
-                outStream.str(string());
-                outStream.clear();
-            }
+    // ------ Length bins; the SV counts leave out -49/-20 to 20/49 ------
+    const vector<int64_t> genotypeNumVec = count_num(total_.genotypeLengths);
+    const vector<int64_t> recallNumVec = count_num(total_.recallLengths);
+    const vector<int64_t> misCallNumVec = count_num(total_.misCallLengths);
+    const vector<int64_t> allNumVec = count_num(total_.allLengths);
+
+    outFile << "length/length: genotype_recall/misgenotype_call/recall/mis_call/call/fail_call/all\n";
+
+    for (size_t i = 0; i < lengthVec_.size(); i++) {
+        outFile << lengthVec_[i] << ": "
+                << genotypeNumVec[i] << "/"
+                << recallNumVec[i] - genotypeNumVec[i] << "/"
+                << recallNumVec[i] << "/"
+                << misCallNumVec[i] << "/"
+                << recallNumVec[i] + misCallNumVec[i] << "/"
+                << allNumVec[i] - recallNumVec[i] << "/"
+                << allNumVec[i] << endl;
+
+        if (10 <= i && i <= 14) {
+            genotype_recall -= genotypeNumVec[i];
+            recall -= recallNumVec[i];
+            mis_call -= misCallNumVec[i];
+            all -= allNumVec[i];
         }
     }
 
-    if (outStream.tellp() > 0) {
-        string outTxt = outStream.str();
-        SAVEClass.save(outTxt);
-        outStream.str(string());
-        outStream.clear();
-    }
+    outFile << "\n";
+    save_block("sv", genotype_recall, recall, mis_call, all);
 
-    return 0;
+    outFile.close();
+    if (!outFile) throw runtime_error("Cannot write 'vcf_evulate.out'.");
 }
 
-// Write the cumulative ROC tables (all, SNP, indel, deletion, insertion) from the highest score down.
-void VCFRecall::roc_calculate(
-    const vector<int64_t> & allLengthList
-) {
-    ofstream allFile;
-    allFile.open("weight.all.table", ios::out);
-    ofstream snpFile;
-    snpFile.open("weight.snp.table", ios::out);
-    ofstream indelFile;
-    indelFile.open("weight.indel.table", ios::out);
-    ofstream delFile;
-    delFile.open("weight.del.table", ios::out);
-    ofstream insFile;
-    insFile.open("weight.ins.table", ios::out);
+// Write the cumulative ROC tables (all, SNP, indel, deletion, insertion) from the highest call score down: recall from truth records, precision from calls.
+void VCFRecall::write_roc_tables()
+{
+    const int64_t svSize = SV_SIZE;
+    const vector<pair<string, function<bool(int64_t)> > > tableVec = {
+        {"weight.all.table", [](int64_t) { return true; }},
+        {"weight.snp.table", [](int64_t length) { return length == 0; }},
+        {"weight.indel.table", [svSize](int64_t length) { return length > -svSize && length < svSize && length != 0; }},
+        {"weight.del.table", [svSize](int64_t length) { return length <= -svSize; }},
+        {"weight.ins.table", [svSize](int64_t length) { return length >= svSize; }}
+    };
+    auto count_class = [](const map<float, vector<int64_t> >& rocMap, float score, const function<bool(int64_t)>& inClass) {
+        const auto iter = rocMap.find(score);
+        return iter == rocMap.end() ? int64_t(0) : int64_t(count_if(iter->second.begin(), iter->second.end(), inClass));
+    };
 
-    // ------ All variants ------
-    string outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
-    int64_t allTruePositives = allLengthList.size();
-    int64_t truePositives = 0;
-    int64_t falsePositives = 0;
-    int64_t trueNegatives = 0;
-    int64_t falseNegatives = 0;
+    for (const auto& [fileName, inClass] : tableVec) {
+        string outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
+        const int64_t allTruePositives = count_if(total_.allLengths.begin(), total_.allLengths.end(), inClass);
+        int64_t truePositives = 0;  // truth records matched by a call at or above the score
+        int64_t callTruePositives = 0;  // such calls
+        int64_t falsePositives = 0;
+        const int64_t trueNegatives = 0;
 
-    for (auto iter1 = rocCallMap_.rbegin(); iter1 != rocCallMap_.rend(); iter1++) {
-        auto findIter1 = rocRecallMap_.find(iter1->first);
-        if (findIter1 == rocRecallMap_.end()) {
-            falsePositives += iter1->second.size();
+        for (auto iter = total_.rocCallMap.rbegin(); iter != total_.rocCallMap.rend(); ++iter) {
+            const int64_t callNum = count_class(total_.rocCallMap, iter->first, inClass);
+            const int64_t callTrueNum = count_class(total_.rocRecallMap, iter->first, inClass);
+            const int64_t truthTrueNum = count_class(total_.rocTruthMap, iter->first, inClass);
+            truePositives += truthTrueNum;
+            callTruePositives += callTrueNum;
+            falsePositives += callNum - callTrueNum;
+            if (callNum == 0 && truthTrueNum == 0) continue;
+
+            const int64_t falseNegatives = allTruePositives - truePositives;
+            const float recall = allTruePositives > 0 ? (float)truePositives / allTruePositives : 0;
+            const float precision = callTruePositives + falsePositives > 0 ? (float)callTruePositives / (callTruePositives + falsePositives) : 0;
+            const float Fscore = recall + precision > 0 ? 2 * recall * precision / (recall + precision) : 0;
+
+            outRoc += to_string(iter->first) + "\t"
+                    + to_string(truePositives) + "\t"
+                    + to_string(falsePositives) + "\t"
+                    + to_string(trueNegatives) + "\t"
+                    + to_string(falseNegatives) + "\t"
+                    + to_string(recall) + "\t"
+                    + to_string(precision) + "\t"
+                    + to_string(Fscore) + "\n";
         }
-        else {
-            truePositives += findIter1->second.size();
-            falsePositives += iter1->second.size() - findIter1->second.size();
-        }
-        falseNegatives = allTruePositives-truePositives;
-        float recall = (float)truePositives / allTruePositives;
-        float precision = (float)truePositives / (truePositives + falsePositives);
-        float Fscore = (2*recall*precision)/(recall + precision);
 
-        outRoc += to_string(iter1->first) + "\t"
-                + to_string(truePositives) + "\t"
-                + to_string(falsePositives) + "\t"
-                + to_string(trueNegatives) + "\t"
-                + to_string(falseNegatives) + "\t"
-                + to_string(recall) + "\t"
-                + to_string(precision) + "\t"
-                + to_string(Fscore) + "\n";
+        ofstream outFile(fileName, ios::out);
+        outFile << outRoc;
+        outFile.close();
+        if (!outFile) throw runtime_error("Cannot write '" + fileName + "'.");
     }
-    allFile << outRoc;
-    allFile.close();
-
-    // ------ SNPs ------
-    outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
-    allTruePositives = 0;
-    for (size_t i = 0; i < allLengthList.size(); i++) {
-        if (allLengthList[i] == 0) {
-            allTruePositives++;
-        }
-    }
-    truePositives = 0;
-    falsePositives = 0;
-    trueNegatives = 0;
-    falseNegatives = 0;
-
-    for (auto iter1 = rocCallMap_.rbegin(); iter1 != rocCallMap_.rend(); iter1++) {
-        uint32_t allPositiveTmp = 0;
-        for (size_t i = 0; i < iter1->second.size(); i++) {
-            if (iter1->second[i] == 0) {
-                allPositiveTmp++;
-            }
-        }
-
-        uint32_t truePositiveTmp = 0;
-        auto findIter1 = rocRecallMap_.find(iter1->first);
-        if (findIter1 != rocRecallMap_.end()) {
-            for (size_t i = 0; i < findIter1->second.size(); i++) {
-                if (findIter1->second[i] == 0) {
-                    truePositiveTmp++;
-                }
-            }
-        }
-        if (allPositiveTmp == 0) {
-            continue;
-        }
-
-        truePositives += truePositiveTmp;
-        falsePositives += allPositiveTmp - truePositiveTmp;
-
-        falseNegatives = allTruePositives-truePositives;
-        float recall = (float)truePositives / allTruePositives;
-        float precision = (float)truePositives / (truePositives + falsePositives);
-        float Fscore = (2*recall*precision)/(recall + precision);
-
-        outRoc += to_string(iter1->first) + "\t"
-                + to_string(truePositives) + "\t"
-                + to_string(falsePositives) + "\t"
-                + to_string(trueNegatives) + "\t"
-                + to_string(falseNegatives) + "\t"
-                + to_string(recall) + "\t"
-                + to_string(precision) + "\t"
-                + to_string(Fscore) + "\n";
-    }
-    snpFile << outRoc;
-    snpFile.close();
-
-    // ------ Indels (1-49 bp) ------
-    outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
-    allTruePositives = 0;
-    for (size_t i = 0; i < allLengthList.size(); i++) {
-        if (allLengthList[i] > -50 && allLengthList[i] < 50 && allLengthList[i] != 0) {
-            allTruePositives++;
-        }
-    }
-    truePositives = 0;
-    falsePositives = 0;
-    trueNegatives = 0;
-    falseNegatives = 0;
-
-    for (auto iter1 = rocCallMap_.rbegin(); iter1 != rocCallMap_.rend(); iter1++) {
-        int allPositiveTmp = 0;
-        for (size_t i = 0; i < iter1->second.size(); i++) {
-            if (iter1->second[i] > -50 && iter1->second[i] < 50 && iter1->second[i] != 0) {
-                allPositiveTmp++;
-            }
-        }
-
-        int truePositiveTmp = 0;
-        auto findIter1 = rocRecallMap_.find(iter1->first);
-        if (findIter1 != rocRecallMap_.end()) {
-            for (size_t i = 0; i < findIter1->second.size(); i++) {
-                if (findIter1->second[i] > -50 && findIter1->second[i] < 50 && findIter1->second[i] != 0) {
-                    truePositiveTmp++;
-                }
-            }
-        }
-        if (allPositiveTmp == 0) {
-            continue;
-        }
-
-        truePositives += truePositiveTmp;
-        falsePositives += allPositiveTmp - truePositiveTmp;
-
-        falseNegatives = allTruePositives-truePositives;
-        float recall = (float)truePositives / allTruePositives;
-        float precision = (float)truePositives / (truePositives + falsePositives);
-        float Fscore = (2*recall*precision)/(recall + precision);
-
-        outRoc += to_string(iter1->first) + "\t"
-                + to_string(truePositives) + "\t"
-                + to_string(falsePositives) + "\t"
-                + to_string(trueNegatives) + "\t"
-                + to_string(falseNegatives) + "\t"
-                + to_string(recall) + "\t"
-                + to_string(precision) + "\t"
-                + to_string(Fscore) + "\n";
-    }
-    indelFile << outRoc;
-    indelFile.close();
-
-    // ------ Deletions (>= 50 bp) ------
-    outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
-    allTruePositives = 0;
-    for (size_t i = 0; i < allLengthList.size(); i++) {
-        if (allLengthList[i] <= -50) {
-            allTruePositives++;
-        }
-    }
-    truePositives = 0;
-    falsePositives = 0;
-    trueNegatives = 0;
-    falseNegatives = 0;
-
-    for (auto iter1 = rocCallMap_.rbegin(); iter1 != rocCallMap_.rend(); iter1++) {
-        int allPositiveTmp = 0;
-        for (size_t i = 0; i < iter1->second.size(); i++) {
-            if (iter1->second[i] <= -50) {
-                allPositiveTmp++;
-            }
-        }
-
-        int truePositiveTmp = 0;
-        auto findIter1 = rocRecallMap_.find(iter1->first);
-        if (findIter1 != rocRecallMap_.end()) {
-            for (size_t i = 0; i < findIter1->second.size(); i++) {
-                if (findIter1->second[i] <= -50) {
-                    truePositiveTmp++;
-                }
-            }
-        }
-        if (allPositiveTmp == 0) {
-            continue;
-        }
-
-        truePositives += truePositiveTmp;
-        falsePositives += allPositiveTmp - truePositiveTmp;
-
-        falseNegatives = allTruePositives-truePositives;
-        float recall = (float)truePositives / allTruePositives;
-        float precision = (float)truePositives / (truePositives + falsePositives);
-        float Fscore = (2*recall*precision)/(recall + precision);
-
-        outRoc += to_string(iter1->first) + "\t"
-                + to_string(truePositives) + "\t"
-                + to_string(falsePositives) + "\t"
-                + to_string(trueNegatives) + "\t"
-                + to_string(falseNegatives) + "\t"
-                + to_string(recall) + "\t"
-                + to_string(precision) + "\t"
-                + to_string(Fscore) + "\n";
-    }
-    delFile << outRoc;
-    delFile.close();
-
-    // ------ Insertions (>= 50 bp) ------
-    outRoc = rocType_ + "." + rocKey_ + "\tTrue positives\tFalse positives\tTrue negatives\tFalse negatives\trecall\tprecision\tF-score\n";
-    allTruePositives = 0;
-    for (size_t i = 0; i < allLengthList.size(); i++) {
-        if (allLengthList[i] >= 50) {
-            allTruePositives++;
-        }
-    }
-    truePositives = 0;
-    falsePositives = 0;
-    trueNegatives = 0;
-    falseNegatives = 0;
-
-    for (auto iter1 = rocCallMap_.rbegin(); iter1 != rocCallMap_.rend(); iter1++) {
-        int64_t allPositiveTmp = 0;
-        for (size_t i = 0; i < iter1->second.size(); i++) {
-            if (iter1->second[i] >= 50) {
-                allPositiveTmp++;
-            }
-        }
-
-        int64_t truePositiveTmp = 0;
-        auto findIter1 = rocRecallMap_.find(iter1->first);
-        if (findIter1 != rocRecallMap_.end()) {
-            for (size_t i = 0; i < findIter1->second.size(); i++) {
-                if (findIter1->second[i] >= 50) {
-                    truePositiveTmp++;
-                }
-            }
-        }
-        if (allPositiveTmp == 0) {
-            continue;
-        }
-
-        truePositives += truePositiveTmp;
-        falsePositives += allPositiveTmp - truePositiveTmp;
-
-        falseNegatives = allTruePositives-truePositives;
-        float recall = (float)truePositives / allTruePositives;
-        float precision = (float)truePositives / (truePositives + falsePositives);
-        float Fscore = (2*recall*precision)/(recall + precision);
-
-        outRoc += to_string(iter1->first) + "\t"
-                + to_string(truePositives) + "\t"
-                + to_string(falsePositives) + "\t"
-                + to_string(trueNegatives) + "\t"
-                + to_string(falseNegatives) + "\t"
-                + to_string(recall) + "\t"
-                + to_string(precision) + "\t"
-                + to_string(Fscore) + "\n";
-    }
-    insFile << outRoc;
-    insFile.close();
 }

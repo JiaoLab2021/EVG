@@ -19,101 +19,67 @@ VCFWin::VCFWin(
     uint32_t threads
 ) : windowSize_(windowSize), stepSize_(stepSize), chrLenFilename_(chrLenFilename), vcfFilename_(vcfFilename), waysFilename_(waysFilename), outputFileName_(outputFileName), mode_(mode), threads_(threads) {}
 
-// Read the chromosome lengths; throw if the file is missing or a line has fewer than two fields.
+// Read the chromosome lengths (plain or gzip); throw if the file is missing or a line has fewer than two fields.
 void VCFWin::load_chromosome_lengths()
 {
     log_stream() << "Count the number and names of chromosomes.\n";
 
-    string line;
+    static const std::regex spaceReg("\\s+");
+    for (const string& line : read_lines(chrLenFilename_)) {
+        std::vector<std::string> lineList(std::sregex_token_iterator(line.begin(), line.end(), spaceReg, -1), std::sregex_token_iterator());
 
-    ifstream chrLenFile;
-    chrLenFile.open(chrLenFilename_, ios::in);
-
-    if(!chrLenFile.is_open()) {
-        throw runtime_error("'" + chrLenFilename_ + "': No such file or directory.");
-    } else {
-        while(getline(chrLenFile,line)) {
-            if (line.empty()) {
-                continue;
-            } else {
-                static const std::regex spaceReg("\\s+");
-                std::vector<std::string> lineList(std::sregex_token_iterator(line.begin(), line.end(), spaceReg, -1), std::sregex_token_iterator());
-
-                if (lineList.size() < 2) {
-                    throw runtime_error("Format error '" + chrLenFilename_ + "': chrName\tchrLen");
-                }
-
-                chrLenMap_[lineList[0]] = stoul(lineList[1]);
-            }
+        if (lineList.size() < 2) {
+            throw runtime_error("Format error '" + chrLenFilename_ + "': chrName\tchrLen");
         }
+
+        chrLenMap_[lineList[0]] = stoul(lineList[1]);
     }
-    chrLenFile.close();
 }
 
-// Build the window starts and ends of every chromosome, plus a last window up to the chromosome end.
+// Build the windows of every chromosome, cut at its end: one per whole step, then one more at the next step (or after the last window).
 void VCFWin::build_windows()
 {
     log_stream() << "Building step index.\n";
 
     for (const auto& [chrName, chrLen] : chrLenMap_) {
-        uint32_t stepsNumber = static_cast<uint32_t>(std::ceil(chrLen / stepSize_));
-
-        for (uint32_t i = 0; i < stepsNumber; i++) {
-            uint32_t stepStart = i * stepSize_ + 1;
-            uint32_t stepEnd = stepStart + windowSize_ - 1;
-            winStartMap_[chrName].push_back(stepStart);
-            winEndMap_[chrName].push_back(stepEnd);
+        vector<uint32_t>& starts = winStartMap_[chrName];
+        vector<uint32_t>& ends = winEndMap_[chrName];
+        const uint64_t steps = chrLen / stepSize_;
+        for (uint64_t i = 0; i < steps; i++) {
+            starts.push_back(i * stepSize_ + 1);
+            ends.push_back(min<uint64_t>(i * stepSize_ + windowSize_, chrLen));
         }
-        if (winEndMap_[chrName].back()<chrLen) {
-            winStartMap_[chrName].push_back(winEndMap_[chrName].back() + 1);
-            winEndMap_[chrName].push_back(chrLen);
+        const uint64_t start = max<uint64_t>(ends.empty() ? 1 : ends.back() + uint64_t(1), steps * stepSize_ + 1);
+        if (start <= chrLen) {
+            starts.push_back(start);
+            ends.push_back(min<uint64_t>(start + windowSize_ - 1, chrLen));
         }
     }
 }
 
-// Read the sample groups; without -g every sample belongs to group 0.
+// Read the sample groups (plain or gzip); without -g the samples of the VCF form group 0 (count_window_variants).
 void VCFWin::load_groups()
 {
+    if (waysFilename_.empty()) return;
     log_stream() << "Building group index.\n";
 
-    if (waysFilename_.empty()) {
-        waysGroupMap_["0"] = "0";
-        return;
-    }
+    static const std::regex spaceReg("\\s+");
+    for (const string& line : read_lines(waysFilename_)) {
+        std::vector<std::string> lineList(std::sregex_token_iterator(line.begin(), line.end(), spaceReg, -1), std::sregex_token_iterator());
 
-    ifstream waysFile;
-    waysFile.open(waysFilename_, ios::in);
-
-    string line;
-    if (!waysFile.is_open()) {
-        throw runtime_error("'" + waysFilename_ + "': No such file or directory.");
-    } else {
-        while (getline(waysFile, line)) {
-            if (line.empty()) {
-                continue;
-            } else {
-                line = strip(line, '\n');
-
-                static const std::regex spaceReg("\\s+");
-                std::vector<std::string> lineList(std::sregex_token_iterator(line.begin(), line.end(), spaceReg, -1), std::sregex_token_iterator());
-
-                if (lineList.size() < 2) {
-                    lineList = split(line, " ");
-                }
-
-                if (lineList.size() < 2) {
-                    throw runtime_error("Format error '" + waysFilename_ + "': way\tgroup");
-                }
-
-                waysGroupMap_[lineList[0]] = lineList[1];
-            }
+        if (lineList.size() < 2) {
+            lineList = split(line, " ");
         }
-    }
 
-    waysFile.close();
+        if (lineList.size() < 2) {
+            throw runtime_error("Format error '" + waysFilename_ + "': way\tgroup");
+        }
+
+        waysGroupMap_[lineList[0]] = lineList[1];
+    }
 }
 
-// Add the length and group of every non-reference sample genotype to the windows overlapping the variant start.
+// Add the length and group of every non-reference sample genotype to each window that contains the variant start.
 void VCFWin::count_window_variants()
 {
     VCFINFOSTRUCT INFOSTRUCTTMP;
@@ -122,12 +88,11 @@ void VCFWin::count_window_variants()
     vector<string> waysVector;
 
     while(VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-        if (INFOSTRUCTTMP.line.empty()) {
-            continue;
-        }
-
-        if (INFOSTRUCTTMP.line.find("#CHROM") != string::npos) {
+        if (INFOSTRUCTTMP.line.rfind("#CHROM", 0) == 0) {
             waysVector = INFOSTRUCTTMP.lineVec;
+            if (waysFilename_.empty()) {
+                for (size_t i = 9; i < waysVector.size(); i++) waysGroupMap_[waysVector[i]] = "0";
+            }
             continue;
         }
 
@@ -139,53 +104,30 @@ void VCFWin::count_window_variants()
             throw runtime_error("missing the comment line: #CHROM  POS     ID      REF     ALT     QUAL    FILTER  INFO    FORMAT  CW01    CW02......");
         }
 
-        vector<uint32_t> qryLenList;
-        for (size_t i = 0; i < INFOSTRUCTTMP.ALTVec.size(); i++) {
-            qryLenList.push_back(INFOSTRUCTTMP.ALTVec[i].size());
-        }
+        // ------ Windows [first, last) containing POS (starts and ends both ascend) ------
+        static const vector<uint32_t> none;
+        const string& chromosome = INFOSTRUCTTMP.CHROM;
+        const bool known = winStartMap_.count(chromosome) > 0;
+        const vector<uint32_t>& starts = known ? winStartMap_.at(chromosome) : none;
+        const vector<uint32_t>& ends = known ? winEndMap_.at(chromosome) : none;
+        const size_t first = lower_bound(ends.begin(), ends.end(), INFOSTRUCTTMP.POS) - ends.begin();
+        const size_t last = upper_bound(starts.begin(), starts.end(), INFOSTRUCTTMP.POS) - starts.begin();
 
         for (size_t i = 9; i < INFOSTRUCTTMP.lineVec.size(); i++) {
-            vector<int> gtVec = get_gt(
-                INFOSTRUCTTMP.lineVec,
-                i
-            );
-
-            string gt = join(gtVec, "/");
-
-            if (gt == "." || gt == "0" || gt == "0/0" || gt =="0|0") {
+            const vector<int> gtVec = get_gt(INFOSTRUCTTMP.lineVec, i);
+            if (all_of(gtVec.begin(), gtVec.end(), [](int gt) { return gt == 0; })) {
                 continue;
             }
 
-            vector<string> stepsVectorKey;
-
-            for (auto rit = winStartMap_.begin(); rit != winStartMap_.end(); ++rit) {
-                stepsVectorKey.push_back(rit->first);
+            if (!known) {
+                throw runtime_error("'" + chromosome + "' is not in '" + chrLenFilename_ + "'.");
             }
 
-            if (find(stepsVectorKey.begin(), stepsVectorKey.end(), INFOSTRUCTTMP.CHROM) == stepsVectorKey.end()) {
-                throw runtime_error(INFOSTRUCTTMP.CHROM + "\t" + (stepsVectorKey.empty() ? string() : stepsVectorKey[0]));
-            } else {
-                uint32_t indexRight = search_Binary_right(winEndMap_[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS);
-                uint32_t indexLeft = search_Binary_left(winStartMap_[INFOSTRUCTTMP.CHROM], INFOSTRUCTTMP.POS);
-
-                string way = waysVector[i];
-                string group;
-                if (waysGroupMap_.find(way) == waysGroupMap_.end()) {
-                    group = "0";
-                } else {
-                    group = waysGroupMap_[way];
-                }
-
-                uint32_t winStart1 = winStartMap_[INFOSTRUCTTMP.CHROM][indexRight];
-                uint32_t winStart2 = winStartMap_[INFOSTRUCTTMP.CHROM][indexLeft];
-
-                if (indexLeft - indexRight == 1) {
-                    chrWinStartLenMap_[INFOSTRUCTTMP.CHROM][winStart1].push_back(min(winEndMap_[INFOSTRUCTTMP.CHROM][indexRight], INFOSTRUCTTMP.END)-INFOSTRUCTTMP.POS+1);
-                    chrWinStartGroupMap_[INFOSTRUCTTMP.CHROM][winStart1].push_back(group);
-                }
-
-                chrWinStartLenMap_[INFOSTRUCTTMP.CHROM][winStart2].push_back(min(winStart2+windowSize_-1, INFOSTRUCTTMP.END)-INFOSTRUCTTMP.POS+1);
-                chrWinStartGroupMap_[INFOSTRUCTTMP.CHROM][winStart2].push_back(group);
+            const auto groupIter = waysGroupMap_.find(waysVector[i]);
+            const string group = groupIter == waysGroupMap_.end() ? "0" : groupIter->second;
+            for (size_t k = first; k < last; k++) {
+                chrWinStartLenMap_[chromosome][starts[k]].push_back(min(ends[k], INFOSTRUCTTMP.END) - INFOSTRUCTTMP.POS + 1);
+                chrWinStartGroupMap_[chromosome][starts[k]].push_back(group);
             }
         }
     }
@@ -217,16 +159,12 @@ void VCFWin::save_result()
     for (const auto& [chromosome, winStartVec] : winStartMap_) {
         int idxTmp = 0;
 
-        if (chrWinStartLenMap_.find(chromosome) == chrWinStartLenMap_.end()) {
-            continue;
-        }
-
         for (const auto& winStart : winStartVec) {
             uint32_t winEnd = winEndMap_[chromosome][idxTmp];
             map<uint32_t, vector<uint32_t> >::iterator findIter1 = chrWinStartLenMap_[chromosome].find(winStart);
             if (findIter1 != chrWinStartLenMap_[chromosome].end()) {
                 if (mode_ == "length") {
-                    sumValue = accumulate(findIter1->second.begin(), findIter1->second.end(), 0);
+                    sumValue = accumulate(findIter1->second.begin(), findIter1->second.end(), 0.0L);
                     averageValue = sumValue/(winEnd-winStart+1);
                 } else {
                     sumValue = findIter1->second.size();

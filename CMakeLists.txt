@@ -105,6 +105,7 @@ set(SRC_FILES_common
 
 set(SRC_FILES_graphvcf
     src/graphvcf_options.cpp
+    src/allele_match.cpp
     src/vcf_open.cpp
     src/vcf_convert.cpp
     src/vcf_merge.cpp
@@ -141,8 +142,9 @@ endforeach()
 # ------ Install ------
 # EVG.py finds graphvcf, fastAQ, src/evg_pipeline/ and include/ProgramMetadata.hpp next to itself.
 install(TARGETS graphvcf fastAQ DESTINATION bin)
-install(PROGRAMS EVG.py DESTINATION bin)
+install(PROGRAMS EVG.py evg-install-tools DESTINATION bin)
 install(DIRECTORY src/evg_pipeline/ DESTINATION bin/src/evg_pipeline FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
 install(FILES include/ProgramMetadata.hpp DESTINATION bin/include)
+install(FILES completion/evg.bash DESTINATION bin/completion)
 execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink EVG.py ${CMAKE_CURRENT_BINARY_DIR}/EVG)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/EVG DESTINATION bin)

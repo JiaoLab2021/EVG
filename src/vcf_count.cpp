@@ -43,7 +43,7 @@ void VCFCount::count_variants() {
     VCFOPEN VCFOPENCLASS(vcfFileName_, threads_);
 
     while (VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-        if (INFOSTRUCTTMP.line.empty() || INFOSTRUCTTMP.line.find("#") != string::npos) {
+        if (INFOSTRUCTTMP.line.find("#") != string::npos) {
             continue;
         }
 

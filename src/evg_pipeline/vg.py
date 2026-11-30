@@ -22,7 +22,7 @@ def build_vg_index(reference, vcf, workflow, threads, index_dir):
     """Build the vg map or vg giraffe index (vg autoindex, which reuses existing out.* files, so they are removed first) and its snarls."""
     temp_dir = os.path.join(index_dir, "temp")
     prefix = os.path.join(index_dir, "out")
-    cmd = f"rm -rf {temp_dir} {prefix}.* && mkdir -p {temp_dir} && vg autoindex -T {temp_dir} -t {threads} -R XG --workflow {workflow} -r {reference} -v {vcf} -p {prefix} && vg snarls -t 10 {prefix + '.xg'} > {prefix + '.snarls'} && rm -rf {temp_dir}"
+    cmd = f"rm -rf {temp_dir} {prefix}.* && mkdir -p {temp_dir} && vg autoindex -T {temp_dir} -t {threads} -R XG --workflow {workflow} -r {reference} -v {vcf} -p {prefix} && vg snarls -t {threads} {prefix + '.xg'} > {prefix + '.snarls'} && rm -rf {temp_dir}"
     run_cmd(cmd, index_dir, files=["out.*"])
 
 

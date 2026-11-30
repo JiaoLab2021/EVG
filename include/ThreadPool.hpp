@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 #include <stdexcept>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -22,8 +23,13 @@ public:
     {
         if (n_threads == 0) n_threads = 1;
         n_threads_ = n_threads;
-        for (size_t i = 0; i < n_threads_; ++i) {
-            workers_.emplace_back([this]{ this->worker_loop_(); });
+        try {
+            for (size_t i = 0; i < n_threads_; ++i) {
+                workers_.emplace_back([this]{ this->worker_loop_(); });
+            }
+        } catch (...) {
+            stop();
+            throw std::runtime_error("failed to start " + std::to_string(n_threads_) + " threads.");
         }
     }
 

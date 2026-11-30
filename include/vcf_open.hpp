@@ -148,23 +148,12 @@ struct VCFINFOSTRUCT
     }
 };
 
-// A plain, gzip or BGZF VCF file read in chunks of whole records, the record parser and the static record helpers (worker-safe).
-// Records are the lines read the way gzgets did: the final '\n' dropped ('\r' kept), a blank line joined to the next line.
-class VCFFile
+class VCFFile : public TextFile
 {
 public:
-    // Open the file; with threads > 1, BGZF input is inflated on the shared htslib pool. Throw if it cannot be opened.
     VCFFile(
         const string & vcfFileName,
         uint32_t threads
-    );
-
-    bool read_chunk(
-        string & chunk
-    );
-
-    static vector<string_view> split_lines(
-        const string & chunk
     );
 
     void parse_record(
@@ -193,27 +182,14 @@ public:
         const vector<string> & lineVec,
         uint32_t misSampleNum
     );
-
-protected:
-    string vcfFileName_;
-    uint32_t threads_;
-
-private:
-    InputFile file_;
-    string pending_;  // text read after the last chunk boundary
-    bool eof_;
 };
 
-// The result type of a reader without a per-record worker.
 struct NoWork {};
 
-// One record from a VCFReader: its columns, the per-record worker's result (value), and what the worker printed and threw.
-// Records are reused for later chunks; the worker of each data record starts from a default Result.
 template <class Result>
 struct ProcessedRecord : Outcome<Result> {
     VCFINFOSTRUCT info;
 
-    // Exchange the record with other, keeping string storage in circulation.
     void swap(ProcessedRecord& other) {
         using std::swap;
         info.swap(other.info);
@@ -223,31 +199,24 @@ struct ProcessedRecord : Outcome<Result> {
     }
 };
 
-// Read a VCF file record by record. Chunks of records are parsed ahead, 2 * threads at a time on the shared pool (inline with
-// threads <= 1); with a worker, work(info, result) also runs there for every data record (no '#'), its output and exception kept
-// in the record for the caller to replay with get(). A bad line or a read error is thrown when the caller reaches its position.
-// Call read() from the main thread only, never from a pool task.
 template <class Result = NoWork>
 class VCFReader : public VCFFile
 {
 public:
     using Work = function<void(VCFINFOSTRUCT&, Result&)>;
 
-    // Open the file; work, if given, runs on every data record.
     VCFReader(
         const string & vcfFileName,
         uint32_t threads = 1,
         Work work = nullptr
     ) : VCFFile(vcfFileName, threads), work_(std::move(work)), nextRecord_(0) {}
 
-    // Wait for the chunks still being parsed.
     ~VCFReader() {
         for (auto& chunk : parsing_) {
             if (chunk.valid()) chunk.wait();
         }
     }
 
-    // Swap the next record into record (the caller's previous record is reused later); false (record cleared) at the end of the file.
     bool read(ProcessedRecord<Result> & record) {
         if (!next_record()) {
             record.info.clear();
@@ -257,7 +226,6 @@ public:
         return true;
     }
 
-    // Swap the next record's columns into INFOSTRUCTTMP; false (cleared) at the end of the file.
     bool read(VCFINFOSTRUCT & INFOSTRUCTTMP) {
         if (!next_record()) {
             INFOSTRUCTTMP.clear();
@@ -268,7 +236,6 @@ public:
     }
 
 private:
-    // Records of one chunk, parsed up to the first bad line, whose exception is kept.
     struct ParsedChunk {
         vector<ProcessedRecord<Result> > records;
         exception_ptr error;
@@ -282,7 +249,6 @@ private:
     exception_ptr badRecord_;                       // the bad line after records_
     exception_ptr readError_;                       // a read error, raised after the chunks read before it
 
-    // Make records_[nextRecord_] the next record, keeping chunks parsing ahead; rethrow a bad line or read error at its position; false at the end.
     bool next_record() {
         while (nextRecord_ == records_.size()) {
             if (badRecord_) rethrow_exception(badRecord_);
@@ -324,7 +290,6 @@ private:
         return true;
     }
 
-    // Parse a chunk into recycled records, run the worker on data records with their output sliced per record; stop at a bad line.
     ParsedChunk parse_chunk(
         const string & chunk,
         vector<ProcessedRecord<Result> > records
@@ -344,7 +309,7 @@ private:
         for (size_t i = 0; i < lines.size(); ++i) {
             ProcessedRecord<Result>& record = parsed.records[i];
             if (record.info.line.capacity() > 2 * lines[i].size() + 4096) {
-                ProcessedRecord<Result>().swap(record);  // free a record that once held a much longer line
+                ProcessedRecord<Result>().swap(record);
             }
             try {
                 parse_record(lines[i], record.info);
@@ -355,7 +320,7 @@ private:
             }
             record.error = nullptr;
             if (work_) {
-                record.value = Result();  // records are recycled: the worker starts from a fresh result
+                record.value = Result();
                 if (record.info.line.find('#') == string::npos) {
                     try {
                         work_(record.info, record.value);
@@ -379,17 +344,6 @@ private:
     }
 };
 
-// The reader without a per-record worker.
 using VCFOPEN = VCFReader<>;
 
-// Throw if the records of a VCF file are not sorted by position within each chromosome.
 void check_vcf_sort(const string & inputVcf);
-
-// Return the REF length and the ALT lengths of a record: every ALT allele ("all") or the alleles in gtVec ("hap").
-tuple<uint32_t, vector<uint32_t> > get_hap_len(
-    const string & svType,
-    const string & refSeq,
-    const string & qrySeqs,
-    const vector<int> & gtVec,
-    const string & lenType
-);

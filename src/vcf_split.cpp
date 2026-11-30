@@ -2,16 +2,21 @@
 
 #include <regex>
 #include <stdexcept>
+#include <utility>
 
 #include "../include/logger.hpp"
 
 using namespace std;
 
+static int64_t count_in_range(const vector<uint32_t>& values, int64_t low, int64_t high) {
+    return upper_bound(values.begin(), values.end(), high) - lower_bound(values.begin(), values.end(), low);
+}
+
 // Store the inputs, the search distance, the FILTER switch, the output prefix and the thread count.
 VCFSplit::VCFSplit(
     string vcfFileName,
     string baseVcfFileName,
-    int length,
+    uint32_t length,
     bool filterBool,
     string prefix,
     uint32_t threads
@@ -86,7 +91,10 @@ bool VCFSplit::get_len(
 
         string qrySeq;
 
-        uint32_t maxGtNum = stoi(*max_element(evaluate_gt.begin(), evaluate_gt.end()));
+        unsigned long maxGtNum = 0;
+        for (const string& allele : evaluate_gt) {
+            if (allele != ".") maxGtNum = max(maxGtNum, stoul(allele));
+        }
         if (maxGtNum == 0) {  // haploid reference genotype (GT=0)
             return false;
         }
@@ -130,10 +138,6 @@ void VCFSplit::split_by_type()
     ProcessedRecord<SplitResult> record;
     while (VCFOPENCLASS.read(record)) {
         const VCFINFOSTRUCT& INFOSTRUCTTMP = record.info;
-        if (INFOSTRUCTTMP.line.empty()) {
-            continue;
-        }
-
         if (INFOSTRUCTTMP.line.find("#") != string::npos) {
             string headLine = INFOSTRUCTTMP.line + "\n";
             SimpleSave.save(headLine);
@@ -250,10 +254,6 @@ void VCFSplit::split_by_number()
     ProcessedRecord<SplitResult> record;
     while (VCFOPENCLASSBase.read(record)) {
         const VCFINFOSTRUCT& INFOSTRUCTBase = record.info;
-        if (INFOSTRUCTBase.line.empty()) {
-            continue;
-        }
-
         if (INFOSTRUCTBase.line.find("#") == string::npos) {
             const SplitResult& result = record.get();
             if (!result.keep) {
@@ -277,14 +277,10 @@ void VCFSplit::split_by_number()
         measure_record(INFOSTRUCTTMP, result);
     });
 
-    map<string, map<uint32_t, svInfo> > svInfoMap;
+    map<string, multimap<uint32_t, svInfo> > svInfoMap;  // SVs sharing a POS are all kept, in input order
 
     while (VCFOPENCLASS.read(record)) {
         const VCFINFOSTRUCT& INFOSTRUCTTMP = record.info;
-        if (INFOSTRUCTTMP.line.empty()) {
-            continue;
-        }
-
         if (INFOSTRUCTTMP.line.find("#") != string::npos) {
             string headLine = INFOSTRUCTTMP.line + "\n";
             SVs0Save.save(headLine);
@@ -306,49 +302,36 @@ void VCFSplit::split_by_number()
             refEnd = INFOSTRUCTTMP.POS + refLen - 1;
 
             if (refLen >= 50 || qryLen >= 50) {
-                svInfoMap[INFOSTRUCTTMP.CHROM][INFOSTRUCTTMP.POS].information = INFOSTRUCTTMP.line;
-                svInfoMap[INFOSTRUCTTMP.CHROM][INFOSTRUCTTMP.POS].refEnd = refEnd;
+                svInfo info;
+                info.information = INFOSTRUCTTMP.line;
+                info.refEnd = refEnd;
+                svInfoMap[INFOSTRUCTTMP.CHROM].emplace(INFOSTRUCTTMP.POS, move(info));
             }
         }
     }
 
     // ------ Count SNPs and indels near both breakpoints of each SV, flush every 10 MB ------
     for (const auto& [chromosome, refStartInfoMap] : svInfoMap) {
-        const vector<uint32_t>& snpIndelRefStartVec = snpIndelInfoMap[chromosome].refStartVec;
-        const vector<uint32_t>& snpIndelRefEndVec = snpIndelInfoMap[chromosome].refEndVec;
+        snpIndelInfo& snpIndel = snpIndelInfoMap[chromosome];
+        sort(snpIndel.refStartVec.begin(), snpIndel.refStartVec.end());
+        sort(snpIndel.refEndVec.begin(), snpIndel.refEndVec.end());
 
         for (const auto& [refStart, Info] : refStartInfoMap) {
-            int64_t startLeftIdxTmp = search_Binary_right(snpIndelRefEndVec, refStart - length_);
-            int64_t startRightIdxTmp = search_Binary_left(snpIndelRefEndVec, refStart);
-            int64_t endLeftIdxTmp = search_Binary_right(snpIndelRefStartVec, Info.refEnd);
-            int64_t endRightIdxTmp = search_Binary_left(snpIndelRefStartVec, Info.refEnd + length_);
-
-            int64_t leftSnpIndelNum = startRightIdxTmp - startLeftIdxTmp;
-            if (leftSnpIndelNum < 0) {
-                leftSnpIndelNum = 0;
-            } else {
-                leftSnpIndelNum++;
-            }
-
-            int64_t rightSnpIndelNum = endRightIdxTmp - endLeftIdxTmp;
-            if (rightSnpIndelNum < 0) {
-                rightSnpIndelNum = 0;
-            } else {
-                rightSnpIndelNum++;
-            }
-
-            int64_t snpIndelNum = leftSnpIndelNum + rightSnpIndelNum;
+            // SNPs/indels ending in [start - length_, start] or starting in [end + 1, end + length_]
+            const int64_t start = refStart, end = Info.refEnd;
+            const int64_t snpIndelNum = count_in_range(snpIndel.refEndVec, start - length_, start)
+                + count_in_range(snpIndel.refStartVec, end + 1, end + length_);
             if (snpIndelNum == 0) {
                 SVs0Stream << Info.information + "\n";
             } else if (snpIndelNum == 1) {
                 SVs1Stream << Info.information + "\n";
             } else if (snpIndelNum == 2) {
                 SVs2Stream << Info.information + "\n";
-            } else if (snpIndelNum == 4) {
+            } else if (snpIndelNum <= 4) {
                 SVs4Stream << Info.information + "\n";
-            } else if (snpIndelNum == 6) {
+            } else if (snpIndelNum <= 6) {
                 SVs6Stream << Info.information + "\n";
-            } else if (snpIndelNum == 8) {
+            } else if (snpIndelNum <= 8) {
                 SVs8Stream << Info.information + "\n";
             } else {
                 SVsMoreStream << Info.information + "\n";

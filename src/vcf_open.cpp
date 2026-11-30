@@ -1,7 +1,6 @@
 #include "../include/vcf_open.hpp"
 
 #include <functional>
-#include <regex>
 #include <stdexcept>
 
 #include "../include/logger.hpp"
@@ -37,65 +36,13 @@ bool is_missing_gt(const string & gtTxt) {
     return true;
 }
 
-// Return the end of the last complete record in text (just after a '\n' that closes a non-blank line), looking only at '\n's from `from` on; 0 if there is none.
-size_t find_record_end(const string & text, size_t from) {
-    for (size_t pos = text.size(); pos > from; ) {
-        const size_t newline = text.rfind('\n', pos - 1);
-        if (newline == string::npos || newline < from) break;
-        if (newline > 0 && text[newline - 1] != '\n') return newline + 1;
-        pos = newline;
-    }
-    return 0;
-}
-
 }
 
 // Open a plain, gzip or BGZF VCF file; throw if it cannot be opened.
 VCFFile::VCFFile(
     const string & vcfFileName,
     uint32_t threads
-) : vcfFileName_(vcfFileName), threads_(threads), file_(vcfFileName, threads), eof_(false) {}
-
-// Read the next ~256 KB of whole records (the rest at EOF); false at the end; throw on damaged input or a missing BGZF EOF marker.
-bool VCFFile::read_chunk(
-    string & chunk
-) {
-    static constexpr size_t chunkSize = 256 << 10;
-
-    size_t end = 0;
-    while (end == 0 && !eof_) {
-        const size_t from = pending_.size();
-        pending_.resize(from + chunkSize);
-        const ssize_t bytes = file_.read(&pending_[from], chunkSize);
-        pending_.resize(from + bytes);
-        eof_ = bytes == 0;
-        end = eof_ ? pending_.size() : find_record_end(pending_, from);
-    }
-
-    chunk.swap(pending_);
-    pending_.assign(chunk, end, string::npos);
-    chunk.resize(end);
-    return !chunk.empty();
-}
-
-// Split a chunk into record lines (views; '\n' dropped, '\r' kept, a blank line joined to the next, so a final blank line is empty).
-vector<string_view> VCFFile::split_lines(
-    const string & chunk
-) {
-    vector<string_view> lines;
-    size_t pos = 0;
-    while (pos < chunk.size()) {
-        if (chunk[pos] == '\n' && ++pos == chunk.size()) {
-            lines.emplace_back();
-            break;
-        }
-        size_t end = chunk.find('\n', pos);
-        if (end == string::npos) end = chunk.size();
-        lines.emplace_back(chunk.data() + pos, end - pos);
-        pos = end + 1;
-    }
-    return lines;
-}
+) : TextFile(vcfFileName, threads) {}
 
 // Fill INFOSTRUCTTMP from one record line, reusing its strings: lines containing '#' keep only line and lineVec; other lines need at least 9 columns.
 void VCFFile::parse_record(
@@ -113,7 +60,7 @@ void VCFFile::parse_record(
     split(INFOSTRUCTTMP.line, "\t", INFOSTRUCTTMP.lineVec);
 
     if (INFOSTRUCTTMP.lineVec.size() < 9) {
-        throw runtime_error("'" + vcfFileName_ + "' -> The number of vcf columns is less than 9.\n" + INFOSTRUCTTMP.line);
+        throw runtime_error("'" + fileName_ + "' -> The number of vcf columns is less than 9.\n" + INFOSTRUCTTMP.line);
     }
 
     INFOSTRUCTTMP.CHROM = INFOSTRUCTTMP.lineVec[0];
@@ -295,7 +242,7 @@ void check_vcf_sort(const string & inputVcf)
         VCFOPEN VCFOPENCLASS(inputVcf);
 
         while (VCFOPENCLASS.read(INFOSTRUCTTMP)) {
-            if (INFOSTRUCTTMP.line.empty() || INFOSTRUCTTMP.line.find("#") != string::npos) {
+            if (INFOSTRUCTTMP.line.find("#") != string::npos) {
                 continue;
             }
             pass.check_order(INFOSTRUCTTMP);
@@ -304,93 +251,4 @@ void check_vcf_sort(const string & inputVcf)
         pass.fail<bool>(current_exception()).get();
     }
     pass.finish(true).get();
-}
-
-// Return the REF length and the ALT lengths of a record: every ALT allele ("all") or the alleles in gtVec ("hap").
-tuple<uint32_t, vector<uint32_t> > get_hap_len(
-    const string & svType,
-    const string & refSeq,
-    const string & qrySeqs,
-    const vector<int> & gtVec,
-    const string & lenType
-)
-{
-    if (lenType != "hap" && lenType != "all") {
-        throw runtime_error("lenType -> " + lenType);
-    }
-
-    uint32_t refLen = refSeq.size();
-    vector<string> qrySeqVec = split(qrySeqs, ",");
-
-    if (lenType == "hap") {
-        int maxGtNum = *max_element(gtVec.begin(), gtVec.end());
-        if (static_cast<uint32_t>(maxGtNum) > qrySeqVec.size()) {
-            throw runtime_error("number of genotyping and ALT sequences do not match -> " + qrySeqs);
-        }
-    }
-
-    // ------ Length of every allele (index 0 = REF) ------
-    vector<uint32_t> seqLenVec;
-    seqLenVec.push_back(refLen);
-
-    for (size_t i = 0; i < qrySeqVec.size(); i++) {
-        const string& qrySeq = qrySeqVec[i];
-
-        uint32_t refLenTmp = refLen;
-        uint32_t qryLenTmp = qrySeq.size();
-
-        if (qrySeq.find(">") != string::npos) {
-            static const std::regex reg("SVSIZE=(\\d+)");
-            std::smatch match;
-            if (std::regex_search(qrySeq, match, reg)) {
-                if (qrySeq.find("<INS") != string::npos && qrySeq.find("<DEL") == string::npos) {
-                    refLenTmp = refLen;
-                    qryLenTmp = std::stoul(match[1].str());;
-                }
-                else if (qrySeq.find("<INS") == string::npos && qrySeq.find("<DEL") != string::npos) {
-                    refLenTmp = std::stoul(match[1].str());;
-                    qryLenTmp = refLen;
-                }
-                else if (qrySeq.find("<DUP") != string::npos) {
-                    refLenTmp = std::stoul(match[1].str());;
-                    qryLenTmp = refLenTmp * 2;
-                }
-            } else {
-                warning_stream() << "No length information in the fourth column -> " << qrySeq << endl;
-                refLenTmp = refLen;
-                qryLenTmp = qrySeq.size();
-            }
-
-            seqLenVec[0] = refLenTmp;
-        }
-
-        if (svType.find("Duplication") != string::npos && refLenTmp <= 2) {
-            refLenTmp = qryLenTmp;
-            qryLenTmp *= 2;
-        }
-
-        if (seqLenVec.size() == (i + 1)) {
-            seqLenVec.push_back(qryLenTmp);
-        } else {
-            throw runtime_error("Incorrect index for haplotype length -> " + qrySeqs);
-        }
-    }
-
-    // ------ Select the requested alleles ------
-    vector<uint32_t> qryLenVec;
-    if (lenType == "hap") {
-        for (auto gtTmp : gtVec) {
-            qryLenVec.push_back(seqLenVec[gtTmp]);
-        }
-        if (gtVec.size() == 1) {
-            qryLenVec.push_back(qryLenVec[0]);  // a haploid genotype counts its allele twice
-        }
-    }
-    else {
-        for (size_t i = 1; i < seqLenVec.size(); i++) {
-            qryLenVec.push_back(seqLenVec[i]);
-        }
-    }
-
-    return make_tuple(seqLenVec[0], qryLenVec);
 }

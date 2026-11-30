@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include "allele_match.hpp"
 
 namespace graphvcf {
 
 enum class Command { Convert, Merge, Recall, Split, Breakpoint, Count, Filter, Delly2vcf, Win };
 
-// ------ Options (defaults are the single source for parsing and help) ------
 struct ConvertOptions {
     std::string reference_file;
     std::string vcf_file;
@@ -19,16 +22,11 @@ struct ConvertOptions {
 
 struct MergeOptions {
     std::string vcf_file;
-    std::string paragraph_file;
-    std::string graphtyper2_file;
-    std::string bayestyper_file;
-    std::string vg_map_file;
-    std::string vg_giraffe_file;
-    std::string graphaligner_file;
-    std::string pangenie_file;
+    std::vector<std::pair<std::string, std::string> > inputs;  // -i [NAME=]FILE in command-line order: (NAME or "", FILE)
     std::string sample_name = "";
     std::string mode = "all";
     std::string output_file = "";
+    MatchOptions match;
 };
 
 struct RecallOptions {
@@ -37,13 +35,14 @@ struct RecallOptions {
     std::string model = "recall";
     std::string score_field = "";
     std::string roc_type = "genotype";
+    MatchOptions match;
 };
 
 struct SplitOptions {
     std::string vcf_file;
     std::string base_vcf_file;
     std::string mode = "type";
-    int length = 100;
+    uint32_t length = 100;
     std::string prefix = "split";
     bool filter = false;
 };
@@ -81,7 +80,6 @@ struct WinOptions {
     std::string mode = "number";
 };
 
-// The subcommand to run, the thread count and the options of every subcommand.
 struct GraphvcfConfig {
     Command command = Command::Convert;
     uint32_t threads = 4;
@@ -96,17 +94,14 @@ struct GraphvcfConfig {
     WinOptions win;
 };
 
-// Parsed command line; run is false when only help was printed or the options were rejected.
 struct ParseResult {
     GraphvcfConfig config;
     bool run = false;
     int status = 0;
 };
 
-// Parse the subcommand and its options; print help or the error on -h, bad options and parameter errors.
 ParseResult parse_command(int argc, char** argv);
 
-// Print the commands and program information.
 void print_help(const char* executable);
 
 }

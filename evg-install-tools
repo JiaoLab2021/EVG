@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ------ Tools: env name | conda packages | commands EVG calls ------
+TOOLS=(
+    "vg|vg|vg"
+    "graphaligner|graphaligner|GraphAligner"
+    "paragraph|paragraph python<3.13|multigrmpy.py paragraph"
+    "bayestyper|bayestyper==1.5=h176a8bc_0 kmc|bayesTyper bayesTyperTools kmc"
+    "graphtyper|graphtyper|graphtyper"
+    "pangenie|pangenie>=3|PanGenie PanGenie-index"
+    "varigraph|varigraph|varigraph"
+)
+MARK="# evg-install-tools"
+CONDA=${CONDA_EXE:-conda}
+
+log() { echo "[$1::evg-install-tools] $2" >&2; }
+
+usage() {
+    echo "Usage: evg-install-tools [-p PREFIX] [TOOL ...]
+
+install each genotyping tool in its own conda env
+
+  -p PREFIX   EVG conda env [\$CONDA_PREFIX]
+  TOOL        ${TOOLS[*]%%|*} [all]" >&2
+}
+
+prefix=${CONDA_PREFIX:-}
+while getopts "p:h" opt; do
+    case $opt in
+        p) prefix=$OPTARG ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ -z "$prefix" ] || [ ! -d "$prefix/conda-meta" ]; then
+    log E "activate the EVG conda env or give it with -p."; exit 1
+fi
+prefix=$(CDPATH= cd -- "$prefix" && pwd -P)
+base=$("$CONDA" info --base)
+if [ "$prefix" = "$(CDPATH= cd -- "$base" && pwd -P)" ]; then
+    log E "'$prefix' is the conda base env: install EVG in its own env."; exit 1
+fi
+names=" ${TOOLS[*]%%|*} "
+for name in "$@"; do
+    [[ $names == *" $name "* ]] || { log E "unknown tool '$name'."; usage; exit 1; }
+done
+
+for entry in "${TOOLS[@]}"; do
+    IFS='|' read -r name packages commands <<< "$entry"
+    [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
+    env=$prefix/envs/$name
+    for command in $commands; do
+        [ -x "$env/bin/$command" ] && continue
+        log M "creating '$env' ($packages)"
+        read -r -a specs <<< "$packages"
+        "$CONDA" create -y -q -p "$env" --override-channels -c conda-forge -c bioconda -c duzezhen "${specs[@]}"
+        break
+    done
+    for command in $commands; do
+        [ -x "$env/bin/$command" ] || { log E "'$env/bin/$command' not found."; exit 1; }
+        wrapper=$prefix/bin/$command
+        if { [ -e "$wrapper" ] || [ -L "$wrapper" ]; } && ! grep -qF "$MARK" "$wrapper" 2> /dev/null; then
+            log W "kept '$wrapper' (not written by evg-install-tools; remove it or its conda package and rerun to use envs/$name)."
+            continue
+        fi
+        quoted="'${env//\'/\'\\\'\'}'"  # single-quoted for sh
+        printf '#!/bin/sh\n%s: %s\nPATH=%s/bin:"$PATH" exec %s/bin/%s "$@"\n' "$MARK" "$name" "$quoted" "$quoted" "$command" > "$wrapper"
+        chmod +x "$wrapper"
+    done
+    log M "$name: $commands"
+done

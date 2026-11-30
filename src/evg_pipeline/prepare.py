@@ -91,17 +91,18 @@ def downsample_reads(sample_name, read1, read2, ref_base, depth, threads, out_di
 
 
 def convert_reference(reference, out_dir):
-    """Write convert.<reference> with non-ATGCN bases set to N, index it with samtools faidx; return its path."""
-    out_name = "convert." + os.path.basename(reference)
-    cmd = '''awk '{if ($1~/>/) {print $0} else {$0=toupper($0); gsub(/[^ATGCNatgcn]/,"N"); print $0}}' ''' \
-        + reference + " 1>" + out_name
+    """Write convert.<reference> (plain; the input may be gzip, CRLF read as LF, empty lines dropped) with non-ATGCN bases set to N, index it with samtools faidx; return its path."""
+    name = os.path.basename(reference)
+    out_name = "convert." + (name[:-3] if name.endswith((".gz", ".GZ")) else name)
+    cmd = f"zcat -f {reference} | " \
+        + '''awk '{sub(/\\r$/, ""); if ($0 == "") next; if ($1~/>/) {print $0} else {$0=toupper($0); gsub(/[^ATGCNatgcn]/,"N"); print $0}}' 1>''' + out_name
     run_cmd(cmd, out_dir)
     run_cmd(f"samtools faidx {out_name}", out_dir, files=[out_name + ".fai"])
     return os.path.join(out_dir, out_name)
 
 
 def convert_vcf(reference, vcf, mode, threads, out_dir):
-    """Convert the VCF (graphvcf convert, BGZF output), keep SVs only in fast mode, index both; return the vcf, sv and region paths."""
+    """Convert the VCF (graphvcf convert, BGZF output, messages in graphvcf.log), keep SVs only in fast mode, index both; return the vcf, sv and region paths."""
     vcf_name = f"convert.{os.path.basename(vcf.replace('.gz', ''))}"
     vcf_gz = os.path.join(out_dir, vcf_name + ".gz")
     region_file = os.path.join(out_dir, "CHROMOSOME.NAME")
@@ -109,7 +110,7 @@ def convert_vcf(reference, vcf, mode, threads, out_dir):
     # ------ graphvcf convert and tabix ------
     cmd = f"{os.path.join(CODE_DIR, 'graphvcf')} convert -t {threads} -r {reference} -v {vcf} -l 350 -o {vcf_name}.gz" \
           f" && tabix -f {vcf_name}.gz"
-    run_cmd(cmd, out_dir, files=[region_file, vcf_gz, vcf_gz + ".tbi"])
+    run_cmd(cmd, out_dir, files=[region_file, vcf_gz, vcf_gz + ".tbi"], log="graphvcf.log")
     if mode != "fast":
         return {"vcf": vcf_gz, "sv": vcf_gz, "region": region_file}
 

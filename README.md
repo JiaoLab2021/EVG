@@ -20,16 +20,18 @@ A comprehensive benchmark of graph-based genetic variant genotyping algorithms o
 [GraphAligner_url]: https://github.com/maickrau/GraphAligner
 [Paragraph_url]: https://github.com/Illumina/paragraph
 [BayesTyper_url]: https://github.com/bioinformatics-centre/BayesTyper
+[KMC_url]: https://github.com/refresh-bio/KMC
 [GraphTyper2_url]: https://github.com/DecodeGenetics/graphtyper
 [PanGenie_url]: https://github.com/eblerjana/pangenie
+[varigraph_url]: https://github.com/JiaoLab2021/varigraph
 
 Please note the following requirements before building and running the software:
 
 * `Linux` operating system
 * cmake version `3.15` or higher
 * Python version `3.9`
-* C++ compiler that supports `C++17` or higher, GNU `make`, and the `zlib`, `bzip2` and `xz` (liblzma) libraries installed (`libdeflate` is used for faster gzip when found; we recommend using GCC version `"7.3.0"` or newer) for building `graphvcf` and `fastAQ`
-* The following dependencies must also be installed: [tabix][tabix_url], [bwa][bwa_url], [samtools][samtools_url], [VG][VG_url], [GraphAligner][GraphAligner_url], [Paragraph][Paragraph_url], [BayesTyper][BayesTyper_url], [GraphTyper2][GraphTyper2_url], [PanGenie][PanGenie_url]
+* C++ compiler that supports `C++17` or higher, GNU `make`, and the `zlib`, `bzip2` and `xz` (liblzma) libraries installed (`libdeflate` is used for faster gzip when found; GCC `8` or newer) for building `graphvcf` and `fastAQ`
+* The following dependencies must also be installed: [tabix][tabix_url], [bwa][bwa_url], [samtools][samtools_url], [VG][VG_url], [GraphAligner][GraphAligner_url], [Paragraph][Paragraph_url], [BayesTyper][BayesTyper_url], [KMC][KMC_url], [GraphTyper2][GraphTyper2_url], [PanGenie][PanGenie_url], [varigraph][varigraph_url]
 
 ## Recent major updates:
 
@@ -42,12 +44,11 @@ See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 The easiest way to install EVG is through Anaconda, but please note that in this case, the Python version must be `3.9`. Conda will automatically set the Python version for you, so please ensure that your system can install Python `3.9`.
 
 ```shell
-# Create a new environment named evg_env
-conda create -n evg_env
-# Activate the environment
+# Create an environment named evg_env with EVG
+conda create -n evg_env -c conda-forge -c bioconda -c duzezhen evg
 conda activate evg_env
-# Install EVG with all dependencies
-conda install -c bioconda -c conda-forge -c kdm801 -c duzezhen evg
+# Install each genotyping tool in its own environment under $CONDA_PREFIX/envs/
+evg-install-tools
 ```
 
 **Building on Linux**
@@ -72,46 +73,27 @@ echo 'export PATH="$PATH:'$(pwd)'"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-3. Assuming that you have installed all the required software dependencies, please make sure they have been added to your environment path or activated in the corresponding code environment. If you haven't installed them yet, you can use the following code to install all the dependencies:
-
-```shell
-# Create a new environment named evg_env
-conda create -n evg_env
-# Activate the environment
-conda activate evg_env
-# Install software using conda
-conda install -c bioconda -c conda-forge -c kdm801 tabix bwa samtools vg graphaligner paragraph 'bayestyper==1.5=h176a8bc_0' graphtyper kmc pangenie
-# "ModuleNotFoundError: No module named 'pysam.bcftools'", therefore it is recommended to upgrade pysam in this case
-conda update pysam
-```
-
-**Note**
-
-The default version of `PanGenie` installed by conda is `2.1.0`, but `EVG` requires version `3.0` or higher. If you choose `PanGenie` as your downstream tool, please remove the current `PanGenie` from your conda environment and manually install the latest version of `PanGenie`, then add it to your environment variables.
+3. Install the dependencies if needed, for example a conda environment with `python=3.9 tabix bwa samtools`, then `./evg-install-tools` in it for the genotyping tools.
 
 **Test**
 
-To verify that the software has been installed correctly, perform a test run using the following steps:
+Run the test data with all eight tools. EVG first checks that the commands they need are installed; if one is missing, it stops and names it in `log.txt`.
 
 ```shell
-EVG --version
-EVG -h
-graphvcf -h
-fastAQ -h
-tabix -h
-bwa
-samtools
-vg -h
-GraphAligner -h
-paragraph -h
-bayesTyper -h
-graphtyper -h
-PanGenie -h
-kmc -h
-jellyfish -h
-# test
 cd test
-EVG -r test.fa -v test.vcf.gz -s sample.txt --software VG-MAP VG-Giraffe GraphAligner Paragraph BayesTyper GraphTyper2 PanGenie &>log.txt &
+EVG -r test.fa -v test.vcf.gz -s sample.txt --software VG-MAP VG-Giraffe GraphAligner Paragraph BayesTyper GraphTyper2 PanGenie varigraph &>log.txt &
+```
+
+**Tab completion**
+
+<kbd>Tab</kbd> completes subcommands, tool names and files in Bash. A conda install turns it on with `conda activate`. For a source build, add these lines to `~/.bashrc` and run `source ~/.bashrc`:
+
+```bash
+_evg_completion_file="/path/to/EVG/completion/evg.bash"
+if [[ -f "$_evg_completion_file" ]]; then
+    source "$_evg_completion_file"
+fi
+unset _evg_completion_file
 ```
 
 ## Usage
@@ -130,7 +112,7 @@ sample2 sample2.r1.fq.gz sample2.r2.fq.gz
 sampleN sampleN.r1.fq.gz sampleN.r2.fq.gz
 ```
 
-Please note that the Sample file must be formatted exactly as shown above, where each sample is listed with its corresponding read files. Sample names may contain only letters, digits, `_`, `.`, `+` and `-`, and must not start with `.` or `-`.
+Each line holds a sample name and its read files, separated by spaces or tabs: two files for paired-end reads, one for single-end reads. Reads may be FASTQ or FASTA (one line per sequence), plain or gzip, and relative paths are read from the directory where EVG starts. Sample names may contain only letters, digits, `_`, `.`, `+` and `-`, and must not start with `.` or `-`.
 
 **Running**
 
@@ -140,7 +122,7 @@ For convenience, let's assume the following file names for the input:
 * `input.vcf.gz`
 * `sample.txt`
 
-`EVG` automatically selects suitable software based on the genome, mutation and sequencing data. If desired, users can also use the `"--software"` command to specify their preferred software. The default running command is as follows:
+`EVG` automatically selects suitable software based on the genome size and the read length and depth of the samples. If desired, users can also use the `"--software"` command to specify their preferred software. The default running command is as follows:
 
 ```shell
 EVG -r refgenome.fa -v input.vcf.gz -s sample.txt
@@ -162,8 +144,8 @@ merge/
 **Parameter**
 
 * `--depth`: This parameter specifies the maximum sequencing data depth allowed for downstream analysis. If this value is exceeded, EVG will randomly downsample reads to the specified level in order to speed up the run. The default downsampling level is set at 15×, but it can be adjusted to meet specific requirements.
-* `--mode`: This parameter determines the operating mode of `EVG`. In fast mode, only certain software is utilized to genotype SNPs and indels, while precise mode employs all software to genotype all variants.
-* `--force`: Clear the step directories (`convert/`, `bwa/`, `genotype/`, `merge/`) left by an earlier run. Without `--force` or `--resume`, EVG stops if they exist.
+* `--mode`: In fast mode, Paragraph genotypes only variants with an allele of 50 bp or more; the other tools genotype all variants in both modes.
+* `--force`: Clear the step directories (`convert/`, `bwa/`, `genotype/`, `merge/`) left by an earlier run when this run reaches them. Without `--force` or `--resume`, EVG stops at the first one that exists.
 * `--resume`: Continue a stopped run in the same directory. A command is skipped only if it finished before with the same options (thread counts aside) and none of its files has changed; everything else, including the steps after a re-run command, runs again. Use `--force` after changing the external tools.
 
 **graphvcf**
@@ -171,12 +153,15 @@ merge/
 If you already have results from different genotyping software and do not need to use EVG, you can directly use `graphvcf` to merge your results.
 
 ```shell
-graphvcf merge -v merged.vcf.gz --Paragraph xx.vcf.gz --BayesTyper xx.vcf.gz --VG-Giraffe xx.vcf.gz -n sample1 -o sample.vcf.gz
+graphvcf merge -v merged.vcf.gz -i Paragraph=xx.vcf.gz BayesTyper=xx.vcf.gz VG-Giraffe=xx.vcf.gz -n sample -o sample.vcf.gz
 ```
 
-[graphvcf_url]: https://github.com/JiaoLab2021/EVG/wiki/graphvcf-usage
+* `-v`: the population VCF used for genotyping; `-n`: the sample name in the tool VCFs.
+* `-i`: one VCF per tool, as `NAME=FILE` or `FILE` (the tool is then read from the header). Name the `VG-MAP`, `VG-Giraffe` and `GraphAligner` files, which all appear as `vg`, and use EVG's tool names so the results match EVG.
 
-Detailed instructions for using `graphvcf` can be found on the [Wiki page][graphvcf_url].
+[graphvcf_url]: https://github.com/JiaoLab2021/EVG/blob/main/docs/graphvcf.md
+
+Detailed instructions for using `graphvcf` can be found in [docs/graphvcf.md][graphvcf_url].
 
 ## Citation
 
@@ -190,6 +175,7 @@ Detailed instructions for using `graphvcf` can be found on the [Wiki page][graph
 [GraphTyper2_article]: https://www.nature.com/articles/s41467-019-13341-9
 [samtools_article]: https://academic.oup.com/gigascience/article/10/2/giab008/6137722?login=false
 [PanGenie_article]: https://www.nature.com/articles/s41588-022-01043-w
+[varigraph_article]: https://www.cell.com/molecular-plant/fulltext/S1674-2052(25)00267-9
 
 When using the following tools, please cite the corresponding articles:
 
@@ -232,6 +218,15 @@ When using the following tools, please cite the corresponding articles:
 *  `PanGenie`:
 
     *  Ebler, J., Ebert, P., Clarke, W.E. et al. [Pangenome-based genome inference allows efficient and accurate genotyping across a wide spectrum of variant classes.][PanGenie_article] Nat Genet 54, 518–525 (2022).
+
+*  `varigraph`:
+
+    *  Du, ZZ., He, JB., et al. [Varigraph: An accurate and widely applicable pangenome graph-based variant genotyper for diploid and polyploid genomes.][varigraph_article] Molecular Plant (2025).
+
+## Documentation
+
+Step-by-step guides for installation, usage, output files, `graphvcf`, `fastAQ` and common errors are in the
+[EVG documentation](https://github.com/JiaoLab2021/EVG/tree/main/docs).
 
 ## License
 

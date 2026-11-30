@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.3-r2 (varigraph; merge and recall by allele sequence) (2026-11-29)
+
+### Added
+
+- `varigraph` genotyping (`--software varigraph`, chosen automatically for short reads).
+- `graphvcf merge/recall -H`: allele matching options.
+- Bash Tab completion (`completion/evg.bash`; automatic in conda).
+- User documentation in `docs/` (linked from README).
+- `evg-install-tools`: each genotyping tool in its own conda env (PanGenie 4.2.1 now installs); the `evg` package no longer includes them.
+
+### Changed
+
+- `graphvcf merge`: one `-i [NAME=]FILE ...` for all tool VCFs; genotypes written unphased and ascending (`1/0` becomes `0/1`).
+- `graphvcf merge/recall`: alleles matched by sequence instead of length; recall runs chromosomes in parallel.
+- Text inputs may be gzip, with CRLF line endings or empty lines.
+- `graphvcf` messages kept in `convert/graphvcf.log` and `merge/<sample>.log`.
+- `--threads` limit raised from 256 to 2147483647; `vg snarls` follows it (was 10).
+
+### Fixed
+
+- `graphvcf merge`: calls written on the wrong ALT or site; `0/1` and `1/0` counted as different genotypes; DP and NDP values swapped; DP defined twice in the header.
+- `graphvcf split -m number`: SVs put in the wrong group or dropped.
+- `graphvcf recall`: truth variants matched more than once, recall above 1; genotypes judged differently for truth and call.
+- `graphvcf win`: wrong counts with gaps or overlaps between windows; windows past the chromosome end; average without `-g`; crash on short chromosomes.
+- Hang when the system cannot start all `--threads` threads.
+- A step failed when its messages contained "error" (for example in a path).
+
 ## v1.3-r1 (code structure, resume and threads) (2026-11-25)
 
 ### Added
