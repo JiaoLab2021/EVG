@@ -1,47 +1,52 @@
-#ifndef VCF_RECALL_HPP
-#define VCF_RECALL_HPP
+#pragma once
 
-#include <fstream>
-#include <string>
-#include <string.h>
-#include <iostream>
-#include <vector>
+#include <array>
+#include <cstdint>
 #include <map>
+#include <string>
 #include <tuple>
-#include <unordered_map>
-#include <algorithm>
-#include <iomanip>
-#include <cstdlib>
-#include "zlib.h"
-#include <getopt.h>
-#include <sstream>
+#include <vector>
 
+#include "allele_match.hpp"
 #include "vcf_open.hpp"
-#include "save.hpp"
-#include "strip_split_join.hpp"
-#include "sort_find.hpp"
-#include "get_time.hpp"
-#include "check_vcf_sort.hpp"
-
 
 using namespace std;
 
+// Match status of a truth or call record.
+enum MatchStatus : uint8_t { UNMATCHED, MATCHED, GENOTYPE_CORRECT };
 
-
-void help_recall(char** argv);
-int main_recall(int argc, char** argv);
-
-
-struct vcfStructure
+// A truth or call record kept for matching.
+struct RecallRecord
 {
-    map<string,vector<uint32_t> > refStartVecMap;  // map<chr,vector<refStart> >
-    
-    map<string, map<uint32_t, tuple<uint32_t, vector<uint32_t>, string, int32_t, vector<int> > > > chrStartLenInfoGtTupMap;  // unordered_map<chr, map<refStart, tuple<refLen, qryLenVec, vcfInfo, svLen, gtVec> > >
-    
-    vector<int64_t> allLengthList;  // All the variations in length
+    uint32_t pos;  // POS
+    int64_t svLength;  // length change of the largest called allele (length bins)
+    float score;  // ROC score (calls)
+    vector<int> gtVec;  // genotype of the evaluated (last) sample
+    string line;  // columns 1-9 and the evaluated sample column
 };
 
-// Bool function that performs statistics on the variation length
+// The truth and call records of one chromosome, each in input order.
+struct RecallChromosome
+{
+    string name;
+    vector<RecallRecord> truths;
+    vector<RecallRecord> calls;
+};
+
+// What chromosomes add to the reports, vcf_evulate.out and the ROC tables: one chromosome, or the total (without report text).
+struct RecallResult
+{
+    array<string, 5> reportTexts;  // recall.true, genotype.true, genotype.err, miscall, failcall
+    vector<int64_t> allLengths;  // every truth record
+    vector<int64_t> recallLengths;  // truth records with a matched allele
+    vector<int64_t> genotypeLengths;  // genotype-correct truth records
+    vector<int64_t> misCallLengths;  // call records without a matched allele
+    map<float, vector<int64_t> > rocCallMap;  // map<score, vector<length> > of all calls
+    map<float, vector<int64_t> > rocRecallMap;  // map<score, vector<length> > of the calls counted as true (-r)
+    map<float, vector<int64_t> > rocTruthMap;  // map<score of its calls (-r recall: best, genotype: lowest), vector<length> > of the truth records counted as true (-r)
+};
+
+// True if a length lies in [d1, d2].
 class f_mod_r
 {
 private:
@@ -54,185 +59,68 @@ public:
     bool operator() (int64_t x) {return  dv1 <= x && x <= dv2;}
 };
 
-
+// Compare the calls of a genotyped VCF with a truth VCF and write evaluation tables.
 class VCFRecall
 {
 private:
-    // input
     string trueVCFFileName_;
     string evaluateFileName_;
+    string mode_;  // -m: recall, genotype or gramtools
     string rocKey_;
     string rocType_;
+    MatchOptions match_;
+    uint32_t threads_;
 
-    vcfStructure trueVCFStrcuture_;
-
-    // ROC -> save the number of DP or GQ
     int rocColNum_;
     vector<string> rocKeyVec_;
 
-    // Variable length range
     vector<string> lengthVec_;
 
-    // output
     static const int32_t bufferSize_ = 10 * 1024 * 1024;
-    map<float, vector<int32_t> > rocCallMap_;  // map<DP/GQ, vector<length>> The software identifies all variants
-    map<float, vector<int32_t> > rocRecallMap_;  // map<DP/GQ, vector<length>> The software identifies the correct variants
-    
-public:
-    /**
-	 * init
-	 *
-	 * @param trueVCFFileName    true set
-     * @param evaluateFileName   evaluation set
-     * @param rocKey             Keywords used to extract roc score
-     * @param rocType            roc calculation rules (recall/genotype)
-     * 
-	**/
-    VCFRecall(
-        const string& trueVCFFileName, 
-        const string& evaluateFileName, 
-        const string& rocKey, 
-        const string& rocType
-    );
 
+    vector<RecallChromosome> chromosomes_;  // in first-seen order: truth, then call-only chromosomes
+    RecallResult total_;  // sum over the chromosomes
 
-    /**
-     * build the index of true VCF file
-     * 
-     * @return void
-    **/
-    void build_true_index();
+    RecallResult evaluate_chromosome(
+        const RecallChromosome & chromosome
+    ) const;
 
+    tuple<vector<MatchStatus>, vector<MatchStatus>, vector<vector<uint32_t> > > match_calls(
+        const vector<RecallRecord> & truths,
+        const vector<RecallRecord> & calls
+    ) const;
 
-    /**
-	 * Convert the results of gramtools
-     * 
-     * @return void
-	**/
-    void gramtools_convert();
-
-
-    /**
-	 * genotype evaluation function
-     * 
-     * @return void
-	**/
-    void evulate_gt();
-
-
-    /**
-	 * genotype evaluation function
-     * 
-     * @return void
-	**/
-    void evulate_recall();
-
-
-    /**
-	 * Get a list of loci genotypes.
-	 *
-	 * @param informationsVec  vcfInfoList
-     * @param sampleIdx        Index of the sample genotype, with the default value 0 representing the last column
-     * 
-     * 
-     * @return gtVec           vector <int>
-	**/
     vector<int> get_gt(
-        const vector<string> & informationsVec, 
+        const vector<string> & informationsVec,
         int sampleIdx = 0
-    );
+    ) const;
 
-
-    /**
-	 * Get a list of loci genotypes.
-	 *
-     * @param INFOSTRUCTTMP    line information
-     * 
-     * 
-     * @return rocNum
-	**/
     float get_roc(
         const VCFINFOSTRUCT& INFOSTRUCTTMP
     );
 
-
-    /**
-	 * Get the length information of the variation
-	 *
-     * @param refLen            ref length
-	 * @param qryLenVec         qry Length list
-     * @param gtVec             Genotype list
-     * 
-     * 
-     * @return int32_t              svLength
-	**/
-    int32_t sv_length_select(
-        const uint32_t & refLen, 
-        const vector<uint32_t> & qryLenVec, 
-        const vector<int> & gtVec
-    );
-
-
-    /**
-	 * Statistical variation length information
-	 *
-	 * @param length_list         Length list
-     * 
-     * 
-     * @return vector<int64_t>   The length of each interval
-	**/
     vector<int64_t> count_num(
-        vector<int64_t> length_list
+        const vector<int64_t> & length_list
     );
 
-
-    /**
-	 * Get the length of the haplotype.
-	 *
-     * @param svType                         Variation type
-	 * @param refSeq                         ref column information
-     * @param qrySeqs                        qry Column information
-     * @param gtVec                          Typing information of loci
-     * @param lenType                        Take only the length corresponding to the haplotype or all the lengths (hap/all)
-     * 
-     * 
-     * @return tuple<int, vector<int> >      tuple<refLen, vector<qryLen> >
-	**/
-    tuple<uint32_t, vector<uint32_t> > get_hap_len(
-        const string & svType, 
-        const string & refSeq, 
-        const string & qrySeqs, 
-        const vector<int> & gtVec, 
-        const string & lenType
-    );
-    
-
-    /**
-	 * Save the result of failCall in recall
-	 *
-	 * @param chrStartLenInfoGtTupMap     The rest of the vcf information is used in the true set
-     * @param outFileName                 Output file name
-     * 
-     * 
-     * @return int             0
-	**/
-    int saveFailCall(
-        map<string, map<uint32_t, tuple<uint32_t, vector<uint32_t>, string, int32_t, vector<int> > > > & chrStartLenInfoGtTupMap, 
-        const string & outFileName
+public:
+    VCFRecall(
+        const string& trueVCFFileName,
+        const string& evaluateFileName,
+        const string& mode,
+        const string& rocKey,
+        const string& rocType,
+        const MatchOptions& match,
+        uint32_t threads
     );
 
+    void convert_gramtools();
 
-    /**
-	 * Save the result of failCall in recall
-	 *
-     * @param allLengthList     All variation lengths
-     * 
-     * 
-     * @return int             0
-	**/
-    void roc_calculate(
-        const vector<int64_t> & allLengthList
-    );
+    void build_indexes();
+
+    void evaluate_calls();
+
+    void save_summary();
+
+    void write_roc_tables();
 };
-
-#endif

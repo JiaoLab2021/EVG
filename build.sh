@@ -1,4 +1,9 @@
 #!/bin/bash
+set -euo pipefail
 
-cmake -DCMAKE_INSTALL_PREFIX=$PREFIX .
-make install -j${CPU_COUNT}
+rm -rf build/CMakeCache.txt build/CMakeFiles build/external_build build/generated
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX"
+cmake --build build -j "$CPU_COUNT"
+cmake --install build
+mkdir -p "$PREFIX/etc/conda/activate.d"
+cp completion/conda_activate.sh "$PREFIX/etc/conda/activate.d/evg.sh"

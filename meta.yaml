@@ -1,35 +1,46 @@
+{% set release = load_file_regex(load_file='include/ProgramMetadata.hpp', regex_pattern='version *= *"([0-9.]+)-r([0-9]+)"', from_recipe_dir=True) %}
+
 package:
   name: evg
-  version: 1.2.2
+  version: {{ release.group(1) }}_r{{ release.group(2) }}
 
 source:
   path: .
 
+build:
+  include_recipe: false
+
 requirements:
   build:
-    - cmake >=3.12
-    - gcc >=7.3.0
+    - cmake >=3.15
+    - make
+    - gcc >=8
     - python =3.9
     - zlib
+    - bzip2
+    - xz
+    - libdeflate
 
   run:
-    - cmake >=3.12
-    - gcc >=7.3.0
+    - cmake >=3.15
+    - gcc >=8
     - python =3.9
     - zlib
+    - bzip2
+    - xz
+    - libdeflate
     - tabix
     - bwa
     - samtools
-    - vg
-    - graphaligner
-    - paragraph
-    - bayestyper ==1.5=h176a8bc_0
-    - graphtyper
-    - kmc
-    - pangenie
+
+test:
+  commands:
+    - EVG --version
+    - graphvcf --version
+    - fastAQ --version
 
 channels:
-    - kdm801
+    - duzezhen
     - bioconda
     - defaults
     - conda-forge

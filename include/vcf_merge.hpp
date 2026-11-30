@@ -1,377 +1,159 @@
-#ifndef VCF_MERGE_HPP
-#define VCF_MERGE_HPP
+#pragma once
 
-#include <getopt.h>
-#include <fstream>
-#include <string>
-#include <string.h>
-#include <iostream>
-#include <vector>
-#include <numeric>
-#include <map>
-#include <malloc.h>
-#include "zlib.h"
 #include <cmath>
+#include <map>
+#include <numeric>
 #include <sstream>
+#include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include "vcf_open.hpp"
+#include "allele_match.hpp"
 #include "save.hpp"
 #include "strip_split_join.hpp"
-#include "sort_find.hpp"
-#include "get_time.hpp"
-#include "check_vcf_sort.hpp"
-
+#include "vcf_open.hpp"
 
 using namespace std;
 
-void help_merge(char** argv);
+// One called ALT of a tool matched to an ALT of a population record.
+struct AllelePair {
+    uint32_t pos;  // POS of the population record
+    int alt;  // population ALT index (1-based)
+    size_t call;  // index of the called ALT
+    double score;  // match_alleles score
+    uint32_t distance;  // distance of the two change starts
+    uint32_t posDistance;  // distance of the two record POS
+};
 
-int main_merge(int argc, char** argv);
+// One tool's call placed at a population site.
+struct SiteCall {
+    float depth = 0;  // total depth of the call
+    vector<int> gtVec;  // population allele of each haplotype
+    double score = 0;  // mean match score of the alleles placed here
+    uint64_t distance = 0;  // summed distance of their change starts
+    uint32_t size = 0;  // largest length change of the alleles placed here
+};
 
+// Index of the population VCF and the placed tool calls.
+struct baseVcfStruct {
+    string headInfo;
 
- struct baseVcfStruct {
-    string headInfo; // Comment lines of the vcf
+    map<string, vector<tuple<uint32_t, uint32_t, int> > > alleleStartMap;  // map<chromosome, sorted vector<(change start, POS, ALT index)> >
 
-    map<string, vector<uint32_t> > startMap;  // map<chromosome, vector<start>>
-    map<string, vector<uint32_t> > refLenMap;  // map<chromosome, vector<refLen>>
-    map<string, vector<vector<uint32_t> > > qryLenVecVecMap;  // map<chromosome, vector<vector<qryLen> > >, When a locus has multiple alleles, this is used to preserve the length of the qry
-
-    // sample information
     vector<string> sampleNameVec;
+    size_t columnNum = 0;  // columns of the #CHROM line
 
-    // Store the vcfInfo of baseVcf
-    unordered_map<string, unordered_map<uint32_t, tuple<string, vector<string> > > > BaseInfoTupMap;  // map<chromosome, map<start, tuple<vcfInfo, vector<gt> > > >
+    unordered_map<string, unordered_map<uint32_t, tuple<string, vector<string> > > > BaseInfoTupMap;  // map<chromosome, map<POS, tuple<vcfInfo, vector<gt> > > >
 
-    // Store the results after binary search method, save the software name and the corresponding typing results
-    map<string, map<uint32_t, map<string, tuple<vector<float>, vector<int> > > > > recallSoftwareGtDepVecMap;  // map<chr, map<start, map<software, tuple<vector<depth>, vector<gt> > > > >
-    
-    map<string, tuple<float, float, float>> depthMap;  // map<software, pair<aveDepth, variance, sd>> The last two are the variance and the standard deviation
-    map<string, int> softwateSampleIdx;  // map<software, index>, Index of the sample corresponding to the software file
+    map<string, map<uint32_t, map<string, SiteCall> > > siteCallMap;  // map<chromosome, map<POS, map<software, call> > >
 
-    // Records the number of columns used to find elements after that column when Paragraph is extracted
-    int colNum;
-
-    baseVcfStruct() : colNum(0) {}
+    map<string, tuple<float, float, float>> depthMap;  // map<software, tuple<mean, variance, sd> >
 };
 
+// Index of the calls of one tool, per chromosome.
 struct softwareVcfStruct {
-    string software;  // Software name
+    string software;  // the NAME of -i NAME=FILE, else headerTool
+    string headerTool;  // tool identified from the header ("" if none)
 
-    map<string, vector<uint32_t> > startMap;  // map<chromosome, vector<start>>
-    map<string, vector<uint32_t> > refLenMap;  // map<chromosome, vector<refLen>>
-    map<string, vector<vector<uint32_t> > > qryLenVecVecMap;  // map<chromosome, vector<vector<qryLen> > >, probably 1/2, etc. Therefore, the length of each allele should be stored. If the length was 1, it represented homozygous variation
+    map<string, vector<uint32_t> > posMap;  // map<chromosome, vector<POS> >
     map<string, vector<vector<int> > > gtVecMap;  // map<chromosome, vector<vector<genotype> > >
-    map<string, vector<vector<float> > > depthVecMap;  // map<chromosome, vector<vector<depth> > >
+    map<string, vector<float> > callDepthMap;  // map<chromosome, vector<total depth> >
+    map<string, string> alleleTextMap;  // map<chromosome, VCF columns 1-8 of every call with only REF, the called ALTs and a symbolic call's INFO>
+    map<string, vector<size_t> > alleleEndMap;  // map<chromosome, vector<end of each call's text in alleleTextMap> >
 
-    vector<float> depthVec;  // vector<depth>
+    vector<float> depthVec;  // total depth of every record (depth statistics)
+
+    int sampleIdx = 0;  // column of the sample in the tool VCF
+    size_t emptyNum = 0;  // records whose genotype has no ALT
+    tuple<float, float, float> depthStats;  // tuple<mean, variance, sd> of depthVec
 };
 
-
-
+// Merge the calls of several genome graph tools for one sample on the sites of the population VCF.
 class VCFMerge
 {
 private:
     string trueVcf_;
 
-    string ParagraphVcf_;
-    string GraphTyper2Vcf_;
-    string BayesTyperVcf_;
-    string MAPVcf_;
-    string GiraffeVcf_;
-    string GraphAlignerVcf_;
-    string PanGenieVcf_;
+    vector<pair<string, string> > inputVec_;  // (NAME or "", FILE) of the tool VCFs in command-line order
 
     string sampleName_;
 
-    uint16_t softwareNum_ = 0;  // Records the amount of software used to filter the results
-    bool paragraphInputBool_ = false;  // Whether the user entered paragraph
+    MatchOptions match_;
 
-    map<string, map<int, string > > outChrStartInfoMap_;  // outMap<chromosome, map<refStart, vcfInfo> >
+    uint32_t threads_;
 
-    baseVcfStruct mergeVcfStruct_;  // recore the index of all software
+    size_t softwareNum_ = 0;
+    bool paragraphInputBool_ = false;
 
-    // Index of the most similar sample
+    map<string, map<int, string > > outChrStartInfoMap_;  // map<chromosome, map<POS, vcfInfo> >
+
+    baseVcfStruct mergeVcfStruct_;
+
     uint32_t mostSimilarSampleIdx_ = 0;
-    
 
-    /**
-     * Get the length of the haplotype.
-     *
-     * @param svType                         Variation type
-     * @param refSeq                         ref column information
-     * @param qrySeqs                        qry Column information
-     * @param gtVec                          Typing information of loci
-     * @param lenType                        Take only the length corresponding to the haplotype or all the lengths (hap/all)
-     * 
-     * 
-     * @return tuple<uint32_t, vector<uint32_t> >      tuple<refLen, vector<qryLen> >
-    **/
-    tuple<uint32_t, vector<uint32_t> > get_hap_len(
-        const string & svType, 
-        const string & refSeq, 
-        const string & qrySeqs, 
-        const vector<int> & gtVec, 
-        const string & lenType
-    );
+    Outcome<baseVcfStruct> build_basefile_index() const;
 
+    void index_base_header(const VCFINFOSTRUCT & INFOSTRUCTTMP, baseVcfStruct & index) const;
 
-    /**
-     * Get the typing list of all samples.
-     *
-     * @param lineVec          lineVec
-     * 
-     * 
-     * @return gtVec           vector<string>
-    **/
+    void index_base_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, baseVcfStruct & index) const;
+
     vector<string> get_gt_all(
         const vector<string> & lineVec
-    );
+    ) const;
 
-
-    /**
-     * The results of the software are filtered and indexed, and the files are the output files of the software.
-     *
-     * @date 2023/07/09
-     * 
-     * @param vcfFileName        Software output vcf file
-     * @param software           Software name
-     * 
-     * 
-     * @return void
-    **/
-    void build_softwarefile_index(
-        const string & vcfFileName, 
+    Outcome<softwareVcfStruct> build_softwarefile_index(
+        const string & vcfFileName,
         const string & software
-    );
+    ) const;
 
+    void index_software_header(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwareVcfStruct & softvcfStructure) const;
 
-    // paragraph DP -> 1
-    // graphaligner, vg-map- vg-giraffe DP -> 6
-    // bayestyper MAC -> -1,1.87332
-    // graphtyper DP -> 6
-    // pangenie KC -> 4
-    /**
-     * Get site DP.
-     *
-     * @param informationsVec     vcfInfoVec
-     * @param sampleIdx           sample corresponding column
-     * 
-     * 
-     * @return depthVec        vector<depth>
-    **/
-    vector<float> get_depth(
-        const vector<string> & informationsVec, 
-        const uint32_t& sampleIdx
-    );
+    void index_software_record(const VCFINFOSTRUCT & INFOSTRUCTTMP, softwareVcfStruct & softvcfStructure) const;
 
+    float get_depth(const vector<string> & informationsVec, const uint32_t& sampleIdx) const;
 
-    /**
-     * Get a list of loci genotypes.
-     *
-     * @param informationsVec  vcfInfoList
-     * @param sampleIdx        Index of the sample genotype, with the default value 0 representing the last column
-     * 
-     * 
-     * @return gtVec           vector <int>
-    **/
-    vector<int> get_gt_sample(
-        const vector<string> & informationsVec, 
-        uint32_t sampleIdx
-    );
+    vector<int> get_gt_sample(const vector<string> & informationsVec, uint32_t sampleIdx) const;
 
-
-
-    /**
-     * vcf_merge Function added to the total map after recall
-     *
-     * @date 2023/07/09
-     * 
-     * @param chromosome         Chromosome number
-     * @param trueRefStart       The actual ref starting position
-     * @param software           software
-     * @param qryLenVec          The haplotype of software typing corresponds to the length
-     * @param gtVec              Classification gt list of software
-     * @param gt                 The current cycle of gt
-     * @param depth              The depth corresponding to the site
-     * @param j                  Index of multiple haplotype loops of software
-     * @param k                  Binary search method index of two coordinate loops
-     * @param l                  Cyclic index of true site haplotype
-     * @param indexLeft          Left index of binary search method
-     * @param indexRight         Right index of binary search method
-     * 
-     * 
-     * @return tuple<int, int>   tuple<state, j>  0 -> Add correctly; -1 -> The next loop is required
-    **/
-    tuple<int, int> recall_push(
-        const string chromosome, 
-        const uint32_t trueRefStart, 
-        const string software, 
-        const vector<uint32_t> qryLenVec, 
-        const vector<int> gtVec, 
-        const int gt, 
-        const float depth, 
-        uint32_t j, 
-        uint32_t k,
-        uint32_t l,
-        int64_t & indexLeft, 
-        int64_t & indexRight
-    );
-
-
-    /**
-     * The results of the software are filtered and indexed, and the files are the output files of the software.
-     *
-     * @date 2023/07/09
-     * 
-     * @param softvcfStructure   build_softwarefile_index Indicates the index of the built software vcf
-     * 
-     * @return void
-    **/
-    void vcf_merge(
+    void merge_tool_calls(
         softwareVcfStruct & softvcfStructure
     );
 
+    vector<AllelePair> pair_call_alleles(
+        const string & chromosome,
+        const vector<pair<int, Allele> > & callAlleleVec,
+        bool sameChangeOnly
+    ) const;
 
-    /**
-     * Get the length information of the variation
-     *
-     * @param vcfInfo           vcfInfo
-     * @param gtVec             Genotype list
-     * 
-     * 
-     * @return int              svLength
-    **/
-    int64_t sv_length_select(
-        const string & vcfInfo, 
-        const vector<int> & gtVec
-    );
-
-
-    /**
-     * Filter result according to the depth and number of variants.
-     *
-     * @param gtAllVec        vector of all gt sites
-     * @param softwareVec     Locus vector of all software
-     * @param depthNorVec     The vector of all normalized depths at the site
-     * @param vcfInfo         Variation information at the site
-     * 
-     * @return software
-    **/
     string filter_rule(
-        vector<vector<int>> & gtAllVec, 
-        vector<string> & softwareVec, 
-        vector<float> & depthNorVec, 
+        const vector<vector<int> > & gtAllVec,
+        const vector<string> & softwareVec,
+        const vector<float> & depthNorVec,
+        uint32_t pos,
         const string & vcfInfo
-    );
+    ) const;
 
-
-    /**
-     * Calculate the variance and standard deviation
-     *
-     * @param data     List with site depth
-     * 
-     * @return tuple   make_tuple(mean, variance, std_deviation)
-    **/
-    tuple<float, float, float> cal_var_sd(const vector<float>& data);
+    tuple<float, float, float> cal_var_sd(const vector<float>& data) const;
 public:
-    // EVG running mode
     string mMode;
     string mOutputFileName;
 
-    /**
-	 * init
-	 *
-     * @param mode
-	 * @param trueVcf
-     * @param ParagraphVcf
-     * @param GraphTyper2Vcf
-     * @param BayesTyperVcf
-     * @param MAPVcf
-     * @param GiraffeVcf
-     * @param GraphAlignerVcf
-     * @param PanGenieVcf
-     * @param sampleName       Sample names to be merged
-     * @param outputFileName
-     * 
-	**/
     VCFMerge(
-        const string& trueVcf, 
-        const string& ParagraphVcf, 
-        const string& GraphTyper2Vcf, 
-        const string& BayesTyperVcf, 
-        const string& MAPVcf, 
-        const string& GiraffeVcf, 
-        const string& GraphAlignerVcf, 
-        const string& PanGenieVcf, 
-        const string& sampleName, 
-        const string& mode, 
-        const string& outputFileName
+        const string& trueVcf,
+        const vector<pair<string, string> >& inputVec,
+        const string& sampleName,
+        const string& mode,
+        const string& outputFileName,
+        const MatchOptions& match,
+        uint32_t threads
     );
 
-
-    /**
-     * The base file index is built without filtering the vcf and is used to create the base index. The file is a real vcf file
-     * 
-     * 
-     * @return void
-    **/
-    void build_basefile_index();
-
-
-    /**
-	 * Building index for different software.
-     * 
-     * 
-     * @return softwareNum_
-	**/
     void run_index_merge();
 
+    bool vcf_merge_filter(bool secondBool = false);
 
-    /**
-     * Select software with coverage close to 0
-     * mergeVcfStruct_ -> struct after software merger
-    **/
-
-    /**
-     * Filter and merge result according to the depth and number of variants.
-     *
-     * @param secondBool          second filter
-     * 
-     * @return
-    **/
-   void vcf_merge_filter(bool secondBool = false);
-
-
-    /**
-     * save result
-     * mergeVcfStruct_ -> struct after software merger
-     * outChrStartInfoMap_ -> vcf_merge_filter Output result   outChrStartInfoMap_[chromosome][refStart][refLen][qryLen]
-     * prefix -> Output file name prefix
-    **/
-
-    /**
-	 * save result
-	 *
-     * 
-     * @return void
-	**/
     void result_save();
 
-
-    /**
-     * replace file base name
-     *
-     * @param path
-     * @param directory
-     * @param fileName
-     * 
-     * 
-     * @return void
-    **/
     void extract_directory_FileName(const std::string& path, std::string& directory, std::string& fileName);
-
 };
-
-#endif
