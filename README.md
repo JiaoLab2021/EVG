@@ -159,9 +159,9 @@ graphvcf merge -v merged.vcf.gz -i Paragraph=xx.vcf.gz BayesTyper=xx.vcf.gz VG-G
 * `-v`: the population VCF used for genotyping; `-n`: the sample name in the tool VCFs.
 * `-i`: one VCF per tool, as `NAME=FILE` or `FILE` (the tool is then read from the header). Name the `VG-MAP`, `VG-Giraffe` and `GraphAligner` files, which all appear as `vg`, and use EVG's tool names so the results match EVG.
 
-[graphvcf_url]: https://github.com/JiaoLab2021/EVG/blob/main/docs/graphvcf.md
+[graphvcf_url]: https://evg.readthedocs.io/en/latest/graphvcf.html
 
-Detailed instructions for using `graphvcf` can be found in [docs/graphvcf.md][graphvcf_url].
+Detailed instructions for using `graphvcf` can be found in the [graphvcf documentation][graphvcf_url].
 
 ## Citation
 
@@ -225,8 +225,7 @@ When using the following tools, please cite the corresponding articles:
 
 ## Documentation
 
-Step-by-step guides for installation, usage, output files, `graphvcf`, `fastAQ` and common errors are in the
-[EVG documentation](https://github.com/JiaoLab2021/EVG/tree/main/docs).
+The [EVG documentation](https://evg.readthedocs.io) explains each command, the input and output files and all options.
 
 ## License
 

@@ -28,5 +28,24 @@ EVG -r ../ref.fa -v ../pop.vcf.gz -s ../samples.txt &> evg.log
 | [graphvcf](graphvcf.md) | merge, evaluate and summarise VCFs without running EVG |
 | [fastAQ](fastaq.md) | count, downsample and reformat reads |
 | [FAQ](faq.md) | fix common errors |
+| [Changelog](changelog.md) | see the changes in each version |
 
-These pages describe EVG 1.3-r2. To cite EVG, see the [main README](../README.md#citation).
+## Citation
+
+Du, ZZ., He, JB. & Jiao, WB. [A comprehensive benchmark of graph-based genetic variant genotyping algorithms on plant genomes for creating an accurate ensemble pipeline](https://doi.org/10.1186/s13059-024-03239-1). *Genome Biol* 25, 91 (2024).
+
+## Support
+
+Report problems on [GitHub Issues](https://github.com/JiaoLab2021/EVG/issues).
+
+```{toctree}
+:hidden:
+
+installation
+usage
+output
+graphvcf
+fastaq
+faq
+changelog
+```
