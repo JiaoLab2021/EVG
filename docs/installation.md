@@ -4,15 +4,15 @@ EVG runs on Linux.
 
 ## Conda (recommended)
 
+Once EVG is available on Bioconda, run these commands in an active, dedicated Conda environment with `conda-forge` configured.
+
 ```bash
-conda create -n evg_env -c conda-forge -c bioconda -c duzezhen evg
-conda activate evg_env
+conda install -c bioconda evg
 evg-install-tools
 ```
 
-- `conda create` installs EVG, `graphvcf`, `fastAQ`, `tabix`, `bwa` and `samtools`.
-- `evg-install-tools` installs the genotyping tools, each in its own conda environment inside `evg_env` (their
-  conda packages cannot share one environment). They work whenever `evg_env` is active.
+- `conda install` installs EVG, `graphvcf`, `fastAQ`, `tabix`, `bwa` and `samtools`.
+- `evg-install-tools` installs each genotyping tool in its own environment under `$CONDA_PREFIX/envs/`. The tools are available whenever you activate the EVG environment.
 - `mamba` can be used in place of `conda`.
 
 ## evg-install-tools

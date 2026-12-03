@@ -5,9 +5,10 @@ merges their calls into one VCF per sample.
 
 ## Quick start
 
+Once EVG is available on Bioconda, start in an active, dedicated Conda environment with `conda-forge` configured.
+
 ```bash
-conda create -n evg_env -c conda-forge -c bioconda -c duzezhen evg
-conda activate evg_env
+conda install -c bioconda evg
 evg-install-tools
 mkdir run && cd run
 EVG -r ../ref.fa -v ../pop.vcf.gz -s ../samples.txt &> evg.log

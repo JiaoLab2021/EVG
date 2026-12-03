@@ -1,0 +1,67 @@
+name: Release source archive
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (e.g. v1.3-r2)
+        required: true
+        type: string
+
+jobs:
+  upload-source:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-source-${{ github.event.release.tag_name || inputs.tag }}
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Package the tagged source and submodules
+        shell: bash
+        run: |
+          # A manual run can package a tag that predates this workflow.
+          git show "$GITHUB_SHA:.github/scripts/package_release.sh" > "$RUNNER_TEMP/package_release.sh"
+          bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
+
+      - name: Upload source archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${RELEASE_TAG#v}
+          archive="EVG-v$version-src.tar.gz"
+          bioconda_archive="EVG-${version/-r/_r}-src.tar.gz"
+          cp -- "build/$archive" "build/$bioconda_archive"
+          checksum=$(sha256sum "build/$archive")
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.assets')
+          missing=()
+          for name in "$archive" "$bioconda_archive"; do
+              digest=$(jq -r --arg name "$name" '.[] | select(.name == $name) | (.digest // "unknown")' <<< "$assets")
+              if [[ -z $digest ]]; then
+                  missing+=("build/$name")
+                  continue
+              fi
+              if [[ $digest == unknown ]]; then
+                  gh release download "$RELEASE_TAG" --pattern "$name" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+                  downloaded=$(sha256sum "$RUNNER_TEMP/$name")
+                  digest="sha256:${downloaded%% *}"
+              fi
+              if [[ $digest != "sha256:${checksum%% *}" ]]; then
+                  echo "Existing release asset has a different SHA256: $name" >&2
+                  exit 1
+              fi
+              echo "Verified existing release asset: $name"
+          done
+          for path in "${missing[@]}"; do
+              gh release upload "$RELEASE_TAG" "$path" --repo "$GITHUB_REPOSITORY"
+          done

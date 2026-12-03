@@ -1,7 +1,7 @@
 # EVG
 
 <!-- [![GitHub Downloads](https://img.shields.io/github/downloads/JiaoLab2021/EVG/total.svg?style=social&logo=github&label=Download)](https://github.com/JiaoLab2021/EVG/releases) -->
-<!-- [![BioConda Install](https://img.shields.io/conda/dn/duzezhen/evg.svg?style=flag&label=BioConda%20install)](https://anaconda.org/DuZeZhen/evg) -->
+<!-- [![Bioconda installs](https://img.shields.io/conda/dn/bioconda/evg.svg?style=flag&label=Bioconda%20installs)](https://anaconda.org/bioconda/evg) -->
 [![GitHub last commit](https://img.shields.io/github/last-commit/JiaoLab2021/evg.svg?label=Last%20commit&logo=github&style=flat)](https://github.com/JiaoLab2021/EVG/releases)
 [![Build Status](https://github.com/JiaoLab2021/EVG/actions/workflows/ci.yaml/badge.svg)](https://github.com/JiaoLab2021/EVG/actions)
 
@@ -39,15 +39,12 @@ See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
 ## Installation
 
-**Install via Anaconda**
+**Install via Bioconda**
 
-The easiest way to install EVG is through Anaconda, but please note that in this case, the Python version must be `3.9`. Conda will automatically set the Python version for you, so please ensure that your system can install Python `3.9`.
+Once EVG is available on Bioconda, run these commands in an active, dedicated Conda environment with `conda-forge` configured.
 
 ```shell
-# Create an environment named evg_env with EVG
-conda create -n evg_env -c conda-forge -c bioconda -c duzezhen evg
-conda activate evg_env
-# Install each genotyping tool in its own environment under $CONDA_PREFIX/envs/
+conda install -c bioconda evg
 evg-install-tools
 ```
 
@@ -163,6 +160,10 @@ graphvcf merge -v merged.vcf.gz -i Paragraph=xx.vcf.gz BayesTyper=xx.vcf.gz VG-G
 
 Detailed instructions for using `graphvcf` can be found in the [graphvcf documentation][graphvcf_url].
 
+## Documentation
+
+The [EVG documentation](https://evg.readthedocs.io) explains each command, the input and output files and all options.
+
 ## Citation
 
 [evg_article]: https://doi.org/10.1186/s13059-024-03239-1
@@ -222,10 +223,6 @@ When using the following tools, please cite the corresponding articles:
 *  `varigraph`:
 
     *  Du, ZZ., He, JB., et al. [Varigraph: An accurate and widely applicable pangenome graph-based variant genotyper for diploid and polyploid genomes.][varigraph_article] Molecular Plant (2025).
-
-## Documentation
-
-The [EVG documentation](https://evg.readthedocs.io) explains each command, the input and output files and all options.
 
 ## License
 
