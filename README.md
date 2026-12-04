@@ -42,8 +42,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 **Install via Bioconda**
 
 ```shell
-conda create -n evg_env -c conda-forge -c bioconda evg
-conda activate evg_env
+conda create -n evg -c conda-forge -c bioconda evg
+conda activate evg
 evg-install-tools
 ```
 
