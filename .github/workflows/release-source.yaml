@@ -36,7 +36,7 @@ jobs:
           git show "$GITHUB_SHA:.github/scripts/package_release.sh" > "$RUNNER_TEMP/package_release.sh"
           bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
 
-      - name: Upload source archives
+      - name: Upload source archive
         id: upload
         shell: bash
         env:
@@ -44,51 +44,36 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           archive="EVG-v$version-src.tar.gz"
-          bioconda_archive="EVG-${version/-r/_r}-src.tar.gz"
           checksum=$(sha256sum "build/$archive")
-          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-          names=("$archive")
+          sha256=${checksum%% *}
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"
+          release=$(gh api "$endpoint")
+          asset_digest() {
+              jq -r --arg name "$archive" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release"
+          }
+
+          digest=$(asset_digest)
+          if [[ -z $digest ]]; then
+              gh release upload "$RELEASE_TAG" "build/$archive" --repo "$GITHUB_REPOSITORY"
+              release=$(gh api "$endpoint")
+              digest=$(asset_digest)
+          fi
+          if [[ $digest == unknown ]]; then
+              gh release download "$RELEASE_TAG" --pattern "$archive" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+              downloaded=$(sha256sum "$RUNNER_TEMP/$archive")
+              digest="sha256:${downloaded%% *}"
+          fi
+          if [[ $digest != "sha256:$sha256" ]]; then
+              echo "Release asset is missing or has a different SHA256: $archive" >&2
+              exit 1
+          fi
+          echo "Verified release asset: $archive"
+
           stable=false
           if [[ $version =~ ^[0-9]+(\.[0-9]+)+(-r[0-9]+)?$ ]] && jq -e '(.draft or .prerelease) | not' <<< "$release" >/dev/null; then
-              cp -- "build/$archive" "build/$bioconda_archive"
-              names+=("$bioconda_archive")
               stable=true
           fi
-          asset_digest() {
-              jq -r --arg name "$1" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release"
-          }
-          verify_asset() {
-              local name=$1 digest=$2 downloaded
-              if [[ $digest == unknown ]]; then
-                  gh release download "$RELEASE_TAG" --pattern "$name" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
-                  downloaded=$(sha256sum "$RUNNER_TEMP/$name")
-                  digest="sha256:${downloaded%% *}"
-              fi
-              if [[ $digest != "sha256:${checksum%% *}" ]]; then
-                  echo "Release asset is missing or has a different SHA256: $name" >&2
-                  exit 1
-              fi
-              echo "Verified release asset: $name"
-          }
-          missing=()
-          for name in "${names[@]}"; do
-              digest=$(asset_digest "$name")
-              if [[ -n $digest ]]; then
-                  verify_asset "$name" "$digest"
-              else
-                  missing+=("$name")
-              fi
-          done
-          for name in "${missing[@]}"; do
-              gh release upload "$RELEASE_TAG" "build/$name" --repo "$GITHUB_REPOSITORY"
-          done
-          if (( ${#missing[@]} )); then
-              release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-              for name in "${missing[@]}"; do
-                  verify_asset "$name" "$(asset_digest "$name")"
-              done
-          fi
-          echo "sha256=${checksum%% *}" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
           echo "stable=$stable" >> "$GITHUB_OUTPUT"
 
   update-bioconda:

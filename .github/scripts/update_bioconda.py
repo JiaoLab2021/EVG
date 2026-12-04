@@ -1,4 +1,4 @@
-"""Propose an EVG release when the Bioconda recipe delegates updates to EVG."""
+"""Propose EVG releases against the current Bioconda recipe."""
 
 import json
 import os
@@ -9,7 +9,6 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from conda.models.version import VersionOrder
-from ruamel.yaml import YAML
 
 
 RECIPE_DIR = Path("recipes/evg")
@@ -107,24 +106,23 @@ def release_source(text, current, tag):
     raw = tag.removeprefix("v")
     version = raw.replace("-r", "_r")
     old_file = render(file_field, current)
-    if old_file == f"EVG-v{old_raw}-src.tar.gz":
-        filename = f"EVG-v{raw}-src.tar.gz"
-    elif old_file == f"EVG-{current}-src.tar.gz":
-        filename = f"EVG-{version}-src.tar.gz"
-    else:
+    if old_file not in (f"EVG-v{old_raw}-src.tar.gz", f"EVG-{current}-src.tar.gz"):
         return url_span, None
+    if current == version and old_tag != tag:
+        raise ValueError(f"Recipe uses a different release tag ({old_tag}) for {version}")
 
     future_tag = tag
     if "{{" in tag_field:
-        future_tag = ("v" if tag.startswith("v") else "") + tag_field.removeprefix("v")
-    future_file = filename if "{{" not in file_field else file_field
-    if render(future_tag, version) != tag or render(future_file, version) != filename:
-        return url_span, None
+        template = ("v" if tag.startswith("v") else "") + tag_field.removeprefix("v")
+        if render(template, version) == tag:
+            future_tag = template
+    filename = f"EVG-v{raw}-src.tar.gz"
+    future_file = file_field if render(file_field, version) == filename else filename
     return url_span, RELEASES + future_tag + "/" + future_file
 
 
 def recipe_update(text, tag, digest):
-    """Build a recipe change, or explain who handles this release."""
+    """Update the recipe to the canonical source archive verified by the release job."""
     version = tag.removeprefix("v").replace("-r", "_r")
     current, version_spans = version_fields(text)
     candidate, installed = VersionOrder(version), VersionOrder(current)
@@ -134,35 +132,16 @@ def recipe_update(text, tag, digest):
         print(f"Bioconda already carries a newer version ({current}).")
         return None
 
-    extra = section(text, "extra")
-    config = YAML(typ="safe").load(extra[0])["extra"] if extra else {}
-    autobump = (config or {}).get("autobump") or {}
-    delegated = autobump.get("enable") is False
-    if not delegated and candidate != installed:
-        if SCHEMA_V1.search(text):
-            raise ValueError("The verified Bioconda updater scans meta.yaml. Set extra.autobump.enable: false "
-                             "for EVG to propose updates to recipe.yaml.")
-        if "-r" in tag and not (autobump.get("override") or {}).get("link"):
-            raise ValueError("Bioconda skips release versions containing '-'. Configure extra.autobump.override.link "
-                             "for the underscore-named source, or set extra.autobump.enable: false for EVG updates.")
-        url_span, source = release_source(text, current, tag)
-        url = text[slice(*url_span)]
-        if source and source != url and "{{" in url:
-            raise ValueError("The recipe URL template needs to change for this release tag. "
-                             "Update it or set extra.autobump.enable: false for EVG updates.")
-        print("Bioconda autobump handles updates for this recipe.")
-        return None
-
     url_span, source = release_source(text, current, tag)
     if source is None:
-        if not delegated:
-            print("Bioconda autobump handles this recipe and its source checksum.")
-            return None
         raise ValueError("Recipe source does not select a verified EVG release archive")
     checksum = field(text, "source", "sha256", r"[0-9a-fA-F]{64}")
     if candidate == installed:
-        if version != current or text[slice(*url_span)] != source or text[slice(*checksum)].lower() != digest:
+        if version != current or text[slice(*checksum)].lower() != digest:
             raise ValueError(f"Release {tag} conflicts with Bioconda version {current} or its SHA256")
+        if text[slice(*url_span)] != source:
+            # Migrate the retired filename without changing the version or build number.
+            return text[:url_span[0]] + source + text[url_span[1]:]
         print(f"Bioconda already carries {tag} with the same SHA256.")
         return None
 
