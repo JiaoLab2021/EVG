@@ -41,10 +41,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
 **Install via Bioconda**
 
-Once EVG is available on Bioconda, run these commands in an active, dedicated Conda environment with `conda-forge` configured.
-
 ```shell
-conda install -c bioconda evg
+conda create -n evg_env -c conda-forge -c bioconda evg
+conda activate evg_env
 evg-install-tools
 ```
 
