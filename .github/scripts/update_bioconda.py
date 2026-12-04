@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -20,6 +21,8 @@ SCHEMA_V1 = re.compile(r"^schema_version[ \t]*:[ \t]*1[ \t]*(?:#.*)?\r?$", re.M)
 VERSION = re.compile(r"""^[ \t]*{%\s*set\s+version\s*=\s*(["'])(?P<value>[^"'\n]+)\1\s*%}[ \t]*\r?$""", re.M)
 UPSTREAM_VERSION = re.compile(r"""version\s*\|\s*replace\(\s*(["'])_(r?)\1\s*,\s*(["'])-\2\3\s*\)""")
 RELEASES = "https://github.com/JiaoLab2021/EVG/releases/download/"
+REVIEW_LABEL = "please review & merge"
+REVIEW_COMMENT = "@BiocondaBot please add label"
 
 
 def command(*args):
@@ -162,10 +165,78 @@ def public_api(path, raw=False):
     url = f"https://api.github.com/{path}"
     headers = {"User-Agent": "EVG-release",
                "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
     with urlopen(Request(url, headers=headers), timeout=30) as response:
         return response.read().decode() if raw else json.load(response)
+
+
+def request_reviews():
+    """Request Bioconda review once the upstream checks pass on an EVG update."""
+    pulls = json.loads(command("gh", "pr", "list", "--repo", UPSTREAM, "--base", "master",
+                               "--author", OWNER, "--state", "open", "--limit", "1000",
+                               "--json", "number,headRefName"))
+    for pull in pulls:
+        if re.fullmatch(rf"update-evg-{BASE_VERSION}(?:_r[0-9]+)?", pull["headRefName"]):
+            request_review(pull["number"], pull["headRefName"])
+
+
+def request_review(number, branch):
+    """Check the current PR head, CI results and previous requests before commenting."""
+    api = f"repos/{UPSTREAM}"
+    endpoint = f"{api}/pulls/{number}"
+
+    def eligible(pr):
+        return (pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "master"
+                and pr["user"]["login"] == OWNER and pr["head"]["ref"] == branch
+                and (pr["head"]["repo"] or {}).get("full_name") == f"{OWNER}/bioconda-recipes"
+                and not any(label["name"] == REVIEW_LABEL for label in pr["labels"]))
+
+    pr = public_api(endpoint)
+    if not eligible(pr):
+        return
+    tip = pr["head"]["sha"]
+    # Check runs are attached to the fork head SHA in the upstream repository.
+    checks = public_api(f"{api}/commits/{tip}/check-runs?per_page=100")
+    if len(checks["check_runs"]) != checks["total_count"]:
+        return
+    if any(run["status"] != "completed" or run["conclusion"] not in ("success", "neutral", "skipped")
+           for run in checks["check_runs"]):
+        return
+    statuses = public_api(f"{api}/commits/{tip}/status")
+    if statuses["total_count"] and statuses["state"] != "success":
+        return
+
+    # A new head can report a passing check before the required jobs have registered.
+    base = public_api(f"{api}/branches/master")
+    required = base["protection"]["required_status_checks"]["checks"]
+    passed = {(r["name"], r["app"]["id"]) for r in checks["check_runs"] if r["conclusion"] == "success"}
+    names = {name for name, _ in passed} | {s["context"] for s in statuses["statuses"] if s["state"] == "success"}
+    if not required:
+        return
+    for check in required:
+        name, app = check["context"], check.get("app_id")
+        if name not in names or (app not in (None, -1) and (name, app) not in passed):
+            return
+
+    # A maintainer may add tests or a patch to the recipe during review.
+    files = public_api(f"{endpoint}/files?per_page=100")
+    if len(files) != pr["changed_files"] or not files:
+        return
+    if any(not path.startswith("recipes/evg/") for item in files
+           for path in (item["filename"], item.get("previous_filename", item["filename"]))):
+        return
+    pages = json.loads(command("gh", "api", "--paginate", "--slurp", f"{api}/issues/{number}/comments?per_page=100"))
+    if any(c["user"]["login"] == OWNER and c["body"].strip().lower() == REVIEW_COMMENT.lower()
+           for page in pages for c in page):
+        return
+    if command("gh", "api", "user", "--jq", ".login").lower() != OWNER:
+        raise SystemExit(f"BIOCONDA_PR_TOKEN must belong to {OWNER}.")
+    latest = public_api(endpoint)
+    if eligible(latest) and latest["head"]["sha"] == tip:
+        command("gh", "pr", "comment", str(number), "--repo", UPSTREAM, "--body", REVIEW_COMMENT)
+        print(f"Requested Bioconda review for {latest['html_url']}")
 
 
 def main():
@@ -249,4 +320,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--request-review"]:
+        request_reviews()
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("Usage: update_bioconda.py [--request-review]")
