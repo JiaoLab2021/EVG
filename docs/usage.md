@@ -89,7 +89,7 @@ the cause and submit it again; `--resume` also works on the first run.
 #SBATCH -c 30
 #SBATCH --mem=100G
 #SBATCH -t 24:00:00
-eval "$(conda shell.bash hook)" && conda activate evg_env
+eval "$(conda shell.bash hook)" && conda activate evg
 mkdir -p /data/run && cd /data/run
 EVG -r /data/ref.fa -v /data/pop.vcf.gz -s /data/samples.txt --threads 10 --jobs 3 --resume &>> evg.log
 ```
