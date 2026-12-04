@@ -2,7 +2,7 @@ name: Release source archive
 
 on:
   release:
-    types: [published]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       tag:
@@ -16,6 +16,9 @@ jobs:
     permissions:
       contents: write
     concurrency: release-source-${{ github.event.release.tag_name || inputs.tag }}
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
+      stable: ${{ steps.upload.outputs.stable }}
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
@@ -34,6 +37,7 @@ jobs:
           bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
 
       - name: Upload source archives
+        id: upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,27 +45,81 @@ jobs:
           version=${RELEASE_TAG#v}
           archive="EVG-v$version-src.tar.gz"
           bioconda_archive="EVG-${version/-r/_r}-src.tar.gz"
-          cp -- "build/$archive" "build/$bioconda_archive"
           checksum=$(sha256sum "build/$archive")
-          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.assets')
-          missing=()
-          for name in "$archive" "$bioconda_archive"; do
-              digest=$(jq -r --arg name "$name" '.[] | select(.name == $name) | (.digest // "unknown")' <<< "$assets")
-              if [[ -z $digest ]]; then
-                  missing+=("build/$name")
-                  continue
-              fi
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          names=("$archive")
+          stable=false
+          if [[ $version =~ ^[0-9]+(\.[0-9]+)+(-r[0-9]+)?$ ]] && jq -e '(.draft or .prerelease) | not' <<< "$release" >/dev/null; then
+              cp -- "build/$archive" "build/$bioconda_archive"
+              names+=("$bioconda_archive")
+              stable=true
+          fi
+          asset_digest() {
+              jq -r --arg name "$1" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release"
+          }
+          verify_asset() {
+              local name=$1 digest=$2 downloaded
               if [[ $digest == unknown ]]; then
                   gh release download "$RELEASE_TAG" --pattern "$name" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
                   downloaded=$(sha256sum "$RUNNER_TEMP/$name")
                   digest="sha256:${downloaded%% *}"
               fi
               if [[ $digest != "sha256:${checksum%% *}" ]]; then
-                  echo "Existing release asset has a different SHA256: $name" >&2
+                  echo "Release asset is missing or has a different SHA256: $name" >&2
                   exit 1
               fi
-              echo "Verified existing release asset: $name"
+              echo "Verified release asset: $name"
+          }
+          missing=()
+          for name in "${names[@]}"; do
+              digest=$(asset_digest "$name")
+              if [[ -n $digest ]]; then
+                  verify_asset "$name" "$digest"
+              else
+                  missing+=("$name")
+              fi
           done
-          for path in "${missing[@]}"; do
-              gh release upload "$RELEASE_TAG" "$path" --repo "$GITHUB_REPOSITORY"
+          for name in "${missing[@]}"; do
+              gh release upload "$RELEASE_TAG" "build/$name" --repo "$GITHUB_REPOSITORY"
           done
+          if (( ${#missing[@]} )); then
+              release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+              for name in "${missing[@]}"; do
+                  verify_asset "$name" "$(asset_digest "$name")"
+              done
+          fi
+          echo "sha256=${checksum%% *}" >> "$GITHUB_OUTPUT"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
+  update-bioconda:
+    needs: upload-source
+    if: github.repository == 'JiaoLab2021/EVG' && needs.upload-source.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency: bioconda-evg-${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Check out the recipe updater
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out the current Bioconda recipe
+        uses: actions/checkout@v4
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: master
+          path: bioconda
+          sparse-checkout: recipes/evg
+          persist-credentials: false
+
+      - name: Check or propose the version update
+        working-directory: bioconda
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SOURCE_SHA256: ${{ needs.upload-source.outputs.sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
+        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'
