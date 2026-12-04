@@ -6,8 +6,8 @@ merges their calls into one VCF per sample.
 ## Quick start
 
 ```bash
-conda create -n evg_env -c conda-forge -c bioconda evg
-conda activate evg_env
+conda create -n evg -c conda-forge -c bioconda evg
+conda activate evg
 evg-install-tools
 mkdir run && cd run
 EVG -r ../ref.fa -v ../pop.vcf.gz -s ../samples.txt &> evg.log
