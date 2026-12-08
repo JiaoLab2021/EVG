@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag (e.g. v1.3-r2)
+        description: Published release tag (e.g. v1.3.2)
         required: true
         type: string
 
@@ -16,9 +16,6 @@ jobs:
     permissions:
       contents: write
     concurrency: release-source-${{ github.event.release.tag_name || inputs.tag }}
-    outputs:
-      sha256: ${{ steps.upload.outputs.sha256 }}
-      stable: ${{ steps.upload.outputs.stable }}
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
@@ -37,7 +34,6 @@ jobs:
           bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
 
       - name: Upload source archive
-        id: upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,43 +64,3 @@ jobs:
               exit 1
           fi
           echo "Verified release asset: $archive"
-
-          stable=false
-          if [[ $version =~ ^[0-9]+(\.[0-9]+)+(-r[0-9]+)?$ ]] && jq -e '(.draft or .prerelease) | not' <<< "$release" >/dev/null; then
-              stable=true
-          fi
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "stable=$stable" >> "$GITHUB_OUTPUT"
-
-  update-bioconda:
-    needs: upload-source
-    if: github.repository == 'JiaoLab2021/EVG' && needs.upload-source.outputs.stable == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    concurrency: bioconda-evg-${{ github.event.release.tag_name || inputs.tag }}
-    steps:
-      - name: Check out the recipe updater
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: Check out the current Bioconda recipe
-        uses: actions/checkout@v4
-        with:
-          repository: bioconda/bioconda-recipes
-          ref: master
-          path: bioconda
-          sparse-checkout: recipes/evg
-          persist-credentials: false
-
-      - name: Check or propose the version update
-        working-directory: bioconda
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-          SOURCE_SHA256: ${{ needs.upload-source.outputs.sha256 }}
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
-        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'
