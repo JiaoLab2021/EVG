@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.3-r2 (varigraph; merge and recall by allele sequence) (2026-11-29)
+## v1.3.2 (varigraph; merge and recall by allele sequence) (2026-11-29)
 
 ### Added
 

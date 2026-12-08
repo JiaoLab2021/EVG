@@ -2,20 +2,23 @@
 set -euo pipefail
 umask 022
 
-if [[ $# != 1 || ! ${1:-} =~ ^v?[0-9]+(\.[0-9]+)+(-r[0-9]+|[.-]?(alpha|beta|rc)[0-9]+)?$ ]]; then
-    echo "Usage: package_release.sh TAG_OR_VERSION (e.g. v1.3-r2)" >&2
+if [[ $# != 1 || ! ${1:-} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Usage: package_release.sh TAG (e.g. v1.3.2)" >&2
     exit 2
 fi
 
 cd -- "$(git rev-parse --show-toplevel)"
 version=${1#v}
-tag="refs/tags/$1"
-if [[ $1 != v* ]] && ! git show-ref --verify --quiet "$tag"; then
-    tag="refs/tags/v$version"
-fi
 root="EVG-$version"
 archive="EVG-v$version-src.tar.gz"
-commit=$(git rev-parse --verify "$tag^{commit}")
+commit=$(git rev-parse --verify "refs/tags/$1^{commit}")
+
+program_version=$(git show "$commit:include/ProgramMetadata.hpp" |
+    sed -n 's/^inline constexpr const char\* version *= "\(.*\)";$/\1/p')
+if [[ $program_version != "$version" ]]; then
+    echo "include/ProgramMetadata.hpp has version '$program_version' but the tag is $1" >&2
+    exit 1
+fi
 
 mkdir -p build
 stage=$(mktemp -d build/.evg-src.XXXXXXXX)

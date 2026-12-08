@@ -1,8 +1,8 @@
-{% set release = load_file_regex(load_file='include/ProgramMetadata.hpp', regex_pattern='version *= *"([0-9.]+)-r([0-9]+)"', from_recipe_dir=True) %}
+{% set release = load_file_regex(load_file='include/ProgramMetadata.hpp', regex_pattern='version *= *"([0-9]+[.][0-9]+[.][0-9]+)"', from_recipe_dir=True) %}
 
 package:
   name: evg
-  version: {{ release.group(1) }}_r{{ release.group(2) }}
+  version: {{ release.group(1) }}
 
 source:
   path: .
