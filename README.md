@@ -29,9 +29,9 @@ Please note the following requirements before building and running the software:
 
 * `Linux` operating system
 * cmake version `3.15` or higher
-* Python version `3.9`
+* Python `3.9` or newer
 * C++ compiler that supports `C++17` or higher, GNU `make`, and the `zlib`, `bzip2` and `xz` (liblzma) libraries installed (`libdeflate` is used for faster gzip when found; GCC `8` or newer) for building `graphvcf` and `fastAQ`
-* The following dependencies must also be installed: [tabix][tabix_url], [bwa][bwa_url], [samtools][samtools_url], [VG][VG_url], [GraphAligner][GraphAligner_url], [Paragraph][Paragraph_url], [BayesTyper][BayesTyper_url], [KMC][KMC_url], [GraphTyper2][GraphTyper2_url], [PanGenie][PanGenie_url], [varigraph][varigraph_url]
+* Bioconda installs [tabix][tabix_url], [bwa][bwa_url], [samtools][samtools_url], [VG][VG_url], [GraphAligner][GraphAligner_url], [GraphTyper2][GraphTyper2_url], [PanGenie][PanGenie_url] and [varigraph][varigraph_url] with EVG. [Paragraph][Paragraph_url] and [BayesTyper][BayesTyper_url] (with [KMC][KMC_url]) are optional.
 
 ## Recent major updates:
 
@@ -44,7 +44,6 @@ See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 ```shell
 conda create -n evg -c conda-forge -c bioconda evg
 conda activate evg
-evg-install-tools
 ```
 
 **Building on Linux**
@@ -69,15 +68,26 @@ echo 'export PATH="$PATH:'$(pwd)'"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-3. Install the dependencies if needed, for example a conda environment with `python=3.9 tabix bwa samtools`, then `./evg-install-tools` in it for the genotyping tools.
+3. To install the tools for a source build, run these commands from the EVG source directory. The helper installs each genotyping tool in a separate environment.
+
+```shell
+conda create -n evg -c conda-forge -c bioconda "python>=3.9" "htslib>=1.20" bwa "samtools>=1.20" gzip gawk
+conda activate evg
+./evg-install-tools
+```
+
+**Optional genotyping tools**
+
+To add Paragraph or BayesTyper, activate `evg` and run `./evg-install-tools paragraph` or `./evg-install-tools bayestyper` from the EVG source directory. See the [installation guide](https://evg.readthedocs.io/en/latest/installation.html#optional-genotyping-tools) for details.
 
 **Test**
 
-Run the test data with all eight tools. EVG first checks that the commands they need are installed; if one is missing, it stops and names it in `log.txt`.
+Run the following commands from the EVG source directory to test the tools included with the Bioconda package.
 
 ```shell
 cd test
-EVG -r test.fa -v test.vcf.gz -s sample.txt --software VG-MAP VG-Giraffe GraphAligner Paragraph BayesTyper GraphTyper2 PanGenie varigraph &>log.txt &
+EVG -r test.fa -v test.vcf.gz -s sample.txt --threads 2 --jobs 1 \
+    --software VG-MAP VG-Giraffe GraphAligner GraphTyper2 PanGenie varigraph &>log.txt &
 ```
 
 **Tab completion**
@@ -118,7 +128,7 @@ For convenience, let's assume the following file names for the input:
 * `input.vcf.gz`
 * `sample.txt`
 
-`EVG` automatically selects suitable software based on the genome size and the read length and depth of the samples. If desired, users can also use the `"--software"` command to specify their preferred software. The default running command is as follows:
+`EVG` selects tools based on genome size, read length and depth. For short reads, EVG includes Paragraph and BayesTyper when available and warns when it skips either one. Use `--software` to require a specific set of tools for reproducible results.
 
 ```shell
 EVG -r refgenome.fa -v input.vcf.gz -s sample.txt

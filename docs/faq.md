@@ -6,7 +6,7 @@ EVG prints errors as `[E::...]` lines in the log.
 
 | Message | What to do |
 |---|---|
-| `<command> (<tool>): command not found in PATH (run evg-install-tools)` | install the tool with `evg-install-tools`, or put your own copy on `PATH` |
+| `<command> (<tool>): command not found in PATH.` | activate the EVG environment and check that the selected tool is on `PATH`. For Paragraph or BayesTyper, see [Optional genotyping tools](installation.md#optional-genotyping-tools) |
 | `tabix: command not found in PATH.` (or `bwa`, `samtools`) | activate the EVG environment, or install the missing tool |
 | `<dir>/graphvcf: not found next to EVG.py.` | keep `graphvcf` and `fastAQ` in the same folder as `EVG.py` |
 | `'<file>' No such file or directory.` | check the `-r`, `-v` and `-s` paths |
@@ -23,7 +23,8 @@ EVG prints errors as `[E::...]` lines in the log.
 
 | Warning | Meaning |
 |---|---|
-| `PanGenie version (...) is below 3.0.0` / `Could not read the PanGenie version` | PanGenie is skipped; remove an old PanGenie if there is one (`conda remove pangenie`), then run `evg-install-tools pangenie` |
+| `Skipping <tool>: <command> was not found in PATH.` | EVG continues without the missing tool. To include it, follow [Optional genotyping tools](installation.md#optional-genotyping-tools) |
+| `PanGenie version (...) is below 3.0.0` / `Could not read the PanGenie version` | EVG skips PanGenie. Check that `PATH` points to PanGenie 3 or newer |
 | `no population sample shares a selected genotype` (in `merge/<sample>.log`) | no `h.<sample>.vcf.gz` is written |
 
 The messages of `graphvcf` are kept in `convert/graphvcf.log` and `merge/<sample>.log`. Other tools' messages appear in the EVG log only when they fail.
