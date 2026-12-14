@@ -6,6 +6,7 @@ TOOLS=(
     "vg|vg|vg"
     "graphaligner|graphaligner|GraphAligner"
     "paragraph|paragraph python<3.13|multigrmpy.py paragraph"
+    # Later 1.5 builds crash in makeBloom on the bundled test data.
     "bayestyper|bayestyper==1.5=h176a8bc_0 kmc|bayesTyper bayesTyperTools kmc"
     "graphtyper|graphtyper|graphtyper"
     "pangenie|pangenie>=3|PanGenie PanGenie-index"
@@ -56,7 +57,7 @@ for entry in "${TOOLS[@]}"; do
         [ -x "$env/bin/$command" ] && continue
         log M "creating '$env' ($packages)"
         read -r -a specs <<< "$packages"
-        "$CONDA" create -y -q -p "$env" --override-channels -c conda-forge -c bioconda -c duzezhen "${specs[@]}"
+        "$CONDA" create -y -q -p "$env" --override-channels -c conda-forge -c bioconda "${specs[@]}"
         break
     done
     for command in $commands; do

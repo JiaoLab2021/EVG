@@ -88,7 +88,7 @@ def parse_args(metadata):
     depth_option = parser.add_argument_group(title="depth")
     depth_option.add_argument("--depth", dest="depth", metavar="FLOAT", help="downsample reads to this depth [%(default)s]", type=float, default=15)
     algorithm_option = parser.add_argument_group(title="algorithm")
-    algorithm_option.add_argument("--software", dest="software", metavar="STR", help=f"genotyping software: {', '.join(SOFTWARE)} [auto]", type=str, nargs="+", choices=SOFTWARE, default=None)
+    algorithm_option.add_argument("--software", dest="software", metavar="STR", help=f"genotyping software: {', '.join(SOFTWARE)} [auto, includes Paragraph and BayesTyper for short reads if installed]", type=str, nargs="+", choices=SOFTWARE, default=None)
     algorithm_option.add_argument("--mode", dest="mode", metavar="STR", help="software mode: precise, fast [%(default)s]", type=str, choices=("precise", "fast"), default="precise")
     parallel_option = parser.add_argument_group(title="parallel")
     parallel_option.add_argument("--threads", dest="threads", metavar="INT", help="threads per job [%(default)s]", type=int, default=10)
@@ -145,7 +145,10 @@ def check_software(software):
     for name in software:
         for command in SOFTWARE[name]:
             if shutil.which(command, path=ENV["PATH"]) is None:
-                raise RuntimeError(f"{command} ({name}): command not found in PATH (run evg-install-tools).")
+                message = f"{command} ({name}): command not found in PATH."
+                if name in ("Paragraph", "BayesTyper"):
+                    message += f" Install {name} separately and add its commands to PATH."
+                raise RuntimeError(message)
 
 
 def make_dir(path, args):
@@ -222,7 +225,14 @@ def select_software(args, reads, ref_base, convert_dir):
         if read_len_min >= 10000:
             software = ["GraphAligner"]
         else:
-            software = ["Paragraph", "BayesTyper"]
+            software = []
+            for name in ("Paragraph", "BayesTyper"):
+                for command in SOFTWARE[name]:
+                    if shutil.which(command, path=ENV["PATH"]) is None:
+                        logger.warning(f"Skipping {name}: {command} was not found in PATH.")
+                        break
+                else:
+                    software.append(name)
             software.append("VG-Giraffe" if ref_base > 200 * 1024 * 1024 else "VG-MAP")
             software.append("GraphTyper2" if read_len_min > 130 and depth_min > 5 else "PanGenie")
             software.append("varigraph")

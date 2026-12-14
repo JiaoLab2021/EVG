@@ -8,13 +8,12 @@ merges their calls into one VCF per sample.
 ```bash
 conda create -n evg -c conda-forge -c bioconda evg
 conda activate evg
-evg-install-tools
 mkdir run && cd run
 EVG -r ../ref.fa -v ../pop.vcf.gz -s ../samples.txt &> evg.log
 ```
 
 - `samples.txt` has one line per sample: `name read1 [read2]`, with full read paths ([details](usage.md#inputs)).
-- `evg-install-tools` downloads the tools, so run it where you have internet access.
+- [Paragraph and BayesTyper](installation.md#optional-genotyping-tools) are optional. For short reads, EVG warns when it skips either tool.
 - On a cluster, run `EVG` inside a job ([Slurm example](usage.md#threads-and-memory)).
 - The results are `run/merge/<sample>.vcf.gz`.
 

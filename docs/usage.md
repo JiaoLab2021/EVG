@@ -66,12 +66,16 @@ EVG -r /data/ref.fa -v /data/pop.vcf.gz -s /data/samples.txt &> evg.log
 `varigraph`. Without `--software`, EVG chooses:
 
 - GraphAligner, if every sample's mean read length is at least 10 kb. It uses only the first read file of each sample.
-- Otherwise Paragraph, BayesTyper and varigraph, plus:
+- Otherwise varigraph, plus:
+  - Paragraph and BayesTyper when their respective commands are on `PATH`. EVG logs a warning for each unavailable tool and continues.
   - VG-Giraffe for genomes over about 210 Mb, VG-MAP for smaller ones;
   - GraphTyper2 if every sample has a mean read length over 130 bp and a depth over 5× (after downsampling),
     PanGenie otherwise.
 
-PanGenie needs version 3.0 or newer; otherwise EVG skips it with a warning.
+If you explicitly select Paragraph or BayesTyper with `--software`, EVG stops if any required command is missing.
+See [Optional genotyping tools](installation.md#optional-genotyping-tools) for setup instructions.
+
+PanGenie needs version 3.0 or newer. EVG skips older versions with a warning.
 
 ## Threads and memory
 

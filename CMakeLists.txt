@@ -142,7 +142,11 @@ endforeach()
 # ------ Install ------
 # EVG.py finds graphvcf, fastAQ, src/evg_pipeline/ and include/ProgramMetadata.hpp next to itself.
 install(TARGETS graphvcf fastAQ DESTINATION bin)
-install(PROGRAMS EVG.py evg-install-tools DESTINATION bin)
+install(PROGRAMS EVG.py DESTINATION bin)
+option(EVG_INSTALL_TOOLS_SCRIPT "Install the standalone evg-install-tools helper" ON)
+if(EVG_INSTALL_TOOLS_SCRIPT)
+    install(PROGRAMS evg-install-tools DESTINATION bin)
+endif()
 install(DIRECTORY src/evg_pipeline/ DESTINATION bin/src/evg_pipeline FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
 install(FILES include/ProgramMetadata.hpp DESTINATION bin/include)
 install(FILES completion/evg.bash DESTINATION bin/completion)

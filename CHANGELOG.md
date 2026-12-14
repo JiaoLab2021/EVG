@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.3 (Bioconda dependencies and optional tools) (2026-12-14)
+
+### Changed
+
+- The Bioconda package installs the required genotyping tools alongside EVG, including Varigraph.
+- For short reads, EVG warns and skips Paragraph or BayesTyper when its commands are missing. Requesting either tool explicitly still requires its commands.
+- Source installations retain `evg-install-tools`, which now uses only conda-forge and Bioconda.
+
 ## v1.3.2 (varigraph; merge and recall by allele sequence) (2026-11-29)
 
 ### Added
